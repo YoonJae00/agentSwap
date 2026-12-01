@@ -30,6 +30,7 @@ class AgyAutoEvent(AutoSwitchEvent):
     active: int | None = None
     target: int | None = None
     exhausted: bool = False
+    warnings: tuple[str, ...] = ()
 
     @property
     def outcome(self) -> TickOutcome:
@@ -43,13 +44,15 @@ class AgyAutoEvent(AutoSwitchEvent):
         return {
             "provider": "agy", "status": self.status, "message": self.message,
             "active": self.active, "target": self.target, "exhausted": self.exhausted,
+            "warnings": list(self.warnings),
         }
 
     def human(self) -> str:
         prefix = "Warning: agy Gemini quota exhausted; " if self.exhausted and self.status in (
             "pending", "blocked", "error",
         ) else "agy: "
-        return prefix + self.message
+        warning = " Warning: " + " ".join(self.warnings) if self.warnings else ""
+        return prefix + self.message + warning
 
 
 class AgyAutoSwitch:
@@ -68,6 +71,8 @@ class AgyAutoSwitch:
             return None
         try:
             event = self._evaluate(self.clock())
+        except AgyProcessesBusy:
+            event = AgyAutoEvent("pending", "restoring the selected login is pending until agy is stopped")
         except AgyError as exc:
             event = AgyAutoEvent("error", str(exc))
         except Exception:
@@ -91,6 +96,7 @@ class AgyAutoSwitch:
     def _evaluate(self, now: float) -> AgyAutoEvent | None:
         active, accounts = self.manager.auto_snapshot(
             now=now, interval=self.settings.interval_seconds, dry_run=self.dry_run,
+            wait_idle=self.settings.require_idle,
         )
         if active is None:
             return None
@@ -118,7 +124,9 @@ class AgyAutoSwitch:
                     active.number, target.number, exhausted,
                 )
             try:
-                self.manager.switch(str(target.number), expected=(active, target))
+                result = self.manager.switch(
+                    str(target.number), expected=(active, target), wait_idle=self.settings.require_idle,
+                )
             except AgyTargetUnavailable:
                 continue
             except AgyProcessesBusy:
@@ -133,7 +141,7 @@ class AgyAutoSwitch:
                 )
             return AgyAutoEvent(
                 "switched", f"switched from slot {active.number} to slot {target.number}",
-                active.number, target.number, exhausted,
+                active.number, target.number, exhausted, tuple(result["warnings"]),
             )
         return AgyAutoEvent(
             "blocked", "no eligible saved agy account", active.number, exhausted=exhausted,

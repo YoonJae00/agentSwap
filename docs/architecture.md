@@ -66,7 +66,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
-| `agy/` | `agy.py` | The agy slot index, per-account token and quota storage, quota attempt timestamp and scratch sign-in homes |
+| `agy/` | `agy.py` | The agy slot index, selected slot identity, per-account token and quota storage, quota attempt timestamp and scratch sign-in homes |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
 
 ## Flows that cross modules
@@ -96,6 +96,8 @@ A failure rolls the earlier steps back. Everything under the locks is local I/O;
 Read next: the module docstring of `claude_locks.py`, and the docstring of `_classify_outgoing_credential`.
 
 agy uses separate sign-in, live profile, and store locks, in that order when nested. The sign-in lock protects scratch profile lifetime. The live profile lock keeps quota collection and credential writes from overlapping across backup roots. The store lock covers local I/O only. Purge takes the sign-in and store locks, which sit beside the backup root and keep their identity across runs.
+
+agy records the selected account before publishing the live login. A later agy command or auto tick can preserve a displaced login in its owning slot and reapply the selection. External agy processes do not take the cswap locks.
 
 ### Token refresh
 

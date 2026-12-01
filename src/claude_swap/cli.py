@@ -828,10 +828,16 @@ Examples:
     p_switch.add_argument(
         "account", nargs="?", metavar="NUM|ALIAS|EMAIL", help="Omit to rotate to the next"
     )
-    p_switch.add_argument(
+    process_policy = p_switch.add_mutually_exclusive_group()
+    process_policy.add_argument(
         "--force",
         action="store_true",
-        help="Switch even while agy processes run (they keep the old account)",
+        help="Allow switching while agy is running (the default)",
+    )
+    process_policy.add_argument(
+        "--wait-idle",
+        action="store_true",
+        help="Refuse to switch until no agy processes are running",
     )
     p_switch.add_argument("--json", action="store_true", help="Output JSON")
     p_remove = sub.add_parser("remove", aliases=["rm"], help="Forget a saved account")
@@ -873,6 +879,8 @@ Examples:
         if sys.platform != "win32" and os.geteuid() == 0:
             raise AgyError("Do not run cswap agy as root")
         manager = AgyManager()
+        if action in ("remove", "alias", "policy"):
+            manager.reconcile()
         if action == "list":
             rows = manager.rows()
             if want_json:
@@ -920,7 +928,7 @@ Examples:
             print(f"{accent(verb)} agy {account.label()}")
             print(dimmed(f"Run `cswap agy switch {account.number}` to use it."))
         elif action == "switch":
-            result = manager.switch(args.account, force=args.force)
+            result = manager.switch(args.account, force=args.force, wait_idle=args.wait_idle)
             account = result["account"]
             for message in result["warnings"]:
                 warning(message, file=sys.stderr if want_json else None)
@@ -938,7 +946,6 @@ Examples:
                 )
             elif result["changed"]:
                 print(f"{accent('Switched')} agy to {account.label()}")
-                print(dimmed("Start agy again for it to use this account."))
             else:
                 print(f"agy is already signed in to {account.label()}")
         elif action == "remove":

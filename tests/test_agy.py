@@ -28,14 +28,14 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake agy is a POSIX script")
 
 
-def _token(email: str, secret: str) -> bytes:
+def _token(email: str, secret: str, expiry: str = "2026-12-01T00:00:00Z") -> bytes:
     return json.dumps(
         {
             "token": {
                 "access_token": f"access-{secret}",
                 "token_type": "Bearer",
                 "refresh_token": f"refresh-{secret}",
-                "expiry": "2026-12-01T00:00:00Z",
+                "expiry": expiry,
                 "expires_in": 3599,
             },
             "auth_method": "oauth",
@@ -161,23 +161,23 @@ def test_switch_to_live_account_changes_nothing(manager, temp_home):
     assert _live(temp_home) == before
 
 
-def test_switch_refuses_while_agy_runs_unless_forced(temp_home):
+def test_switch_allows_running_agy_by_default_and_can_require_idle(temp_home):
     manager = AgyManager(home=temp_home, process_finder=lambda: [4242])
     _two_accounts(manager, temp_home)
     with pytest.raises(AgyError, match="4242"):
-        manager.switch("1")
+        manager.switch("1", wait_idle=True)
     assert token_email(_live(temp_home)) == "b@example.com"
 
-    result = manager.switch("1", force=True)
+    result = manager.switch("1")
     assert result["changed"] and result["warnings"]
     assert token_email(_live(temp_home)) == "a@example.com"
 
 
-def test_switch_refuses_when_processes_cannot_be_listed(temp_home):
+def test_wait_idle_refuses_when_processes_cannot_be_listed(temp_home):
     manager = AgyManager(home=temp_home, process_finder=lambda: None)
     _two_accounts(manager, temp_home)
     with pytest.raises(AgyError, match="Could not check"):
-        manager.switch("1")
+        manager.switch("1", wait_idle=True)
 
 
 def test_switch_never_overwrites_an_unsaved_login(manager, temp_home):
@@ -560,18 +560,18 @@ def test_switch_checks_processes_after_acquiring_lock(manager, temp_home):
     with patch.object(manager, "_locked", start_agy_when_lock_is_taken), \
          patch.object(manager, "_find_processes", side_effect=lambda: pids.copy()):
         with pytest.raises(AgyError, match="4242"):
-            manager.switch("1")
+            manager.switch("1", wait_idle=True)
     assert token_email(_live(temp_home)) == "b@example.com"
 
 
-def test_unknown_process_state_requires_force_and_warns(temp_home):
+def test_unknown_process_state_warns_by_default(temp_home):
     with patch.object(agy_module.sys, "platform", "win32"):
         assert agy_module.find_agy_processes() is None
     manager = AgyManager(home=temp_home, process_finder=lambda: None)
     _two_accounts(manager, temp_home)
     with pytest.raises(AgyError, match="Could not check"):
-        manager.switch("1")
-    assert manager.switch("1", force=True)["warnings"]
+        manager.switch("1", wait_idle=True)
+    assert manager.switch("1")["warnings"]
 
 
 @pytest.mark.parametrize("replacement", ["b@example.com", "c@example.com"])
@@ -930,7 +930,7 @@ def test_agy_auto_waits_at_exhaustion_and_retries_from_cache(manager, temp_home,
     rows = parse_quota("Gemini Models\tFive Hour Limit Remaining\t0%\t2099-01-01T00:00:00Z")
     monkeypatch.setattr(manager, "_process_finder", lambda: [123])
     with patch.object(manager, "_usage_locked", return_value=(active, active.email, rows)) as quota:
-        engine = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True))
+        engine = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True, require_idle=True))
         event = engine.tick()
         assert event.status == "pending"
         assert event.exhausted
@@ -1027,3 +1027,131 @@ def test_auto_cli_opt_in_and_dry_run(manager, temp_home, capsys):
         assert "@example.com" not in out
         assert manager.status()["number"] == 1
         quota.assert_called_once()
+
+
+def test_reconcile_rescues_newer_displaced_token_and_restores_selection(manager, temp_home, capsys):
+    _two_accounts(manager, temp_home)
+    manager.switch("work")
+    winner = _live(temp_home)
+    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+    manager.live_token_path.write_bytes(rotated)
+    assert _run_cli(["agy", "move", "work", "5"], capsys)[0] == 0
+    assert _live(temp_home) == rotated
+    code, out, _ = _run_cli(["agy", "status", "--json"], capsys)
+    assert code == 0
+    assert json.loads(out)["number"] == 5
+    assert _live(temp_home) == winner
+    assert (manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME).read_bytes() == rotated
+    assert _project(temp_home).read_text() == "proj-a"
+
+
+def test_reconcile_archives_unordered_token_and_keeps_newer_backup(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    fresh = _token("b@example.com", "B-fresh", "2026-12-06T00:00:00Z")
+    manager.live_token_path.write_bytes(fresh)
+    manager.switch("1")
+    stale = _token("b@example.com", "B-stale", "2026-12-05T00:00:00Z")
+    manager.live_token_path.write_bytes(stale)
+    assert manager.status()["number"] == 1
+    assert (manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME).read_bytes() == fresh
+    recovered = manager.backup_dir / "slots" / "2" / "recovered"
+    assert [p.read_bytes() for p in recovered.iterdir()] == [stale]
+
+
+def test_reconcile_will_not_publish_if_rescue_fails(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+    manager.live_token_path.write_bytes(rotated)
+    with patch.object(manager, "_rescue_displaced", side_effect=OSError("cannot write backup")):
+        with pytest.raises(OSError):
+            manager.status()
+    assert _live(temp_home) == rotated
+    assert manager.status()["number"] == 1
+
+
+def test_auto_switches_while_running_and_reconciles_before_next_quota(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    clock = [1000.]
+    active = manager.resolve("2")
+    exhausted = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 0, None)]
+    engine = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True), clock=lambda: clock[0])
+    with patch.object(manager, "_find_processes", return_value=[123]), \
+         patch.object(manager, "_usage_locked", return_value=(active, active.email, exhausted)) as quota:
+        event = engine.tick()
+        assert event.status == "switched" and event.warnings
+        selected = _live(temp_home)
+        successor = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+        manager.live_token_path.write_bytes(successor)
+        clock[0] += 1
+        assert engine.tick() is None
+        assert _live(temp_home) == selected
+        assert (manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME).read_bytes() == successor
+        quota.assert_called_once()
+
+
+def test_reconcile_leaves_unmanaged_login_available_to_add(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    _sign_in(temp_home, "c@example.com", "C1")
+    unmanaged = _live(temp_home)
+    assert not manager.status()["managed"]
+    assert _live(temp_home) == unmanaged
+    account, _ = manager.add()
+    assert manager.status()["number"] == account.number
+    assert _live(temp_home) == unmanaged
+
+
+def test_reconcile_retries_when_another_token_arrives_during_publication(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    first = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+    second = _token("b@example.com", "B3", "2026-12-06T00:00:00Z")
+    manager.live_token_path.write_bytes(first)
+    writer = agy_module.atomic_write_bytes
+
+    def rotate_after_preparing_file(path, data, **kwargs):
+        if path == manager.live_token_path:
+            check = kwargs["before_replace"]
+
+            def rotate_then_check():
+                manager.live_token_path.write_bytes(second)
+                check()
+
+            kwargs["before_replace"] = rotate_then_check
+        return writer(path, data, **kwargs)
+
+    with patch.object(agy_module, "atomic_write_bytes", side_effect=rotate_after_preparing_file):
+        with pytest.raises(AgyError, match="changed during publication"):
+            manager.reconcile()
+    assert _live(temp_home) == second
+    slot = manager.backup_dir / "slots" / "2"
+    assert (slot / agy_module.TOKEN_NAME).read_bytes() == first
+    assert manager.status()["number"] == 1
+    assert (slot / agy_module.TOKEN_NAME).read_bytes() == second
+
+
+def test_quota_saves_selected_rotation_before_an_old_account_reappears(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    selected = manager.switch("1")["account"]
+    successor = _token("a@example.com", "A2", "2026-12-06T00:00:00Z")
+
+    def quota():
+        manager.live_token_path.write_bytes(successor)
+        return selected, selected.email, [QuotaRow("Gemini Models", "Weekly Limit Remaining", 44, None)]
+
+    with patch.object(manager, "_usage_locked", side_effect=quota):
+        manager.usage()
+    _sign_in(temp_home, "b@example.com", "B1")
+    assert manager.status()["number"] == 1
+    assert _live(temp_home) == successor
+
+
+def test_switch_recovers_selection_after_interrupted_publication(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    with patch.object(manager, "_publish_live", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            manager.switch("1")
+    assert token_email(_live(temp_home)) == "b@example.com"
+    assert manager.status()["number"] == 1
+    assert _live(temp_home) == _token("a@example.com", "A1")

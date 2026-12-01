@@ -23,24 +23,26 @@ Storage, under ``<backup root>/agy`` and separate from the Claude Code slots:
   removals are excluded from rotation and can be retried by number.
 - ``signin-*/``: the private scratch ``$HOME`` of a ``cswap agy login``.
   A completed login is retained here if it could not be saved.
+- ``selected.json``: the identity selected by cswap, recorded before
+  publishing the live credential so interrupted publications can resume.
+- ``slots/<storage number>/recovered/``: additional credential generations
+  retained when a displaced login and its slot hold different credentials.
 
 The store and sign-in locks are siblings of the backup root so purge cannot
 unlink a lock held by another command. Purge takes the sign-in lock first.
 The sign-in lock protects scratch lifetime, and the store lock protects local
 state changes. A separate lock beside the live profile also covers quota
 collection. It precedes the store lock and is shared across backup roots.
-External agy processes do not take it and must stay stopped during a switch.
+External agy processes do not take this lock.
 
-A switch, under the lock: refuse while an agy process runs (it would write
-its own login back over the new one at its next refresh) unless forced; copy
-the live login into the slot whose email it carries, so a refreshed or
-rotated token is not lost; replace or remove the project cache, then publish
-the target token by temp file and rename. If token publication fails, restore
-the previous project cache. A live login whose account has no slot is never
-overwritten: it would be the only copy.
-
-Which account is active is read from the live file on every call, never
-stored, so a sign-in done with agy itself is reported as it is.
+A switch saves the outgoing login, records the chosen slot identity, then
+publishes its project and token. If an external writer brings back another
+managed login, reconcile it before using the profile: preserve the displaced
+token, advance its owning slot only for a newer expiry, and restore the
+selected login. Unknown or incomplete live logins are left in place. An
+offline strace of agy 1.5.21 on Linux saw token-file reads at ACP session/new
+before and after replacement, but could not establish reload in an already
+authenticated session or exercise a real OAuth refresh.
 """
 
 from __future__ import annotations
@@ -59,12 +61,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from claude_swap import paths, spawn
 from claude_swap.exceptions import ClaudeSwitchError, MigrationError
-from claude_swap.fsutil import atomic_write_bytes
+from claude_swap.fsutil import atomic_write_bytes, sync_directory
 from claude_swap.locking import FileLock
 from claude_swap.models import (
     normalize_account_priority,
@@ -171,6 +174,18 @@ def token_email(data: bytes | None) -> str | None:
     ):
         return None
     return _identity_email(obj)
+
+
+def _credential_expiry(data: bytes) -> datetime | None:
+    token = _parse_login(data).get("token")
+    expiry = token.get("expiry") if isinstance(token, dict) else None
+    if not isinstance(expiry, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(expiry)
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
 
 
 def _same(a: str | None, b: str | None) -> bool:
@@ -487,6 +502,124 @@ class AgyManager:
         self._require_default_live_home()
         return token_email(_read(self.live_token_path))
 
+    @property
+    def _selection_path(self) -> Path:
+        return self.backup_dir / "selected.json"
+
+    @staticmethod
+    def _selection(account: AgyAccount) -> dict:
+        return {
+            "storageNumber": account.storage_number,
+            "slotId": account.slot_id,
+            **({"email": account.email} if account.slot_id is None else {}),
+        }
+
+    def _read_selection(self) -> dict | None:
+        raw = _read(self._selection_path)
+        if raw is None:
+            return None
+        try:
+            selected = json.loads(raw)
+        except ValueError:
+            selected = None
+        if not isinstance(selected, dict):
+            raise AgyError("Cannot read the selected agy account")
+        return selected
+
+    def _write_selection(self, selection: dict | None) -> None:
+        if selection is None:
+            self._selection_path.unlink(missing_ok=True)
+        else:
+            atomic_write_bytes(
+                self._selection_path, json.dumps(selection).encode("utf-8"), follow_symlinks=False,
+            )
+        sync_directory(self.backup_dir)
+
+    def _selection_change(
+        self, accounts: list[AgyAccount]
+    ) -> tuple[AgyAccount, AgyAccount, bytes] | None:
+        selected = self._read_selection()
+        if selected is None:
+            return None
+        wanted = next((a for a in accounts if self._selection(a) == selected), None)
+        if wanted is None:
+            return None
+        token = _read(self.live_token_path)
+        actual = self._by_email(accounts, token_email(token))
+        if actual is None:
+            return None
+        if actual == wanted and token == _read(self._slot_dir(actual.storage_number) / TOKEN_NAME):
+            return None
+        return wanted, actual, token
+
+    def reconcile(self, *, wait_idle: bool = False) -> None:
+        """Repair a managed-account mismatch while preserving the displaced login."""
+        if self._read_selection() is None:
+            return
+        self._require_default_live_home()
+        if self._selection_change(self.accounts()) is None:
+            return
+        with self._live_locked(), self._locked():
+            self._reconcile_locked(self.accounts(), wait_idle=wait_idle)
+
+    def _reconcile_locked(self, accounts: list[AgyAccount], *, wait_idle: bool = False) -> None:
+        drift = self._selection_change(accounts)
+        if drift is None:
+            return
+        wanted, actual, displaced = drift
+        if actual == wanted:
+            self._rescue_displaced(actual, displaced)
+            return
+        token, project = self._saved_login(wanted)
+        if wait_idle:
+            self._switch_process_warnings(wait_idle=True)
+        self._rescue_displaced(actual, displaced)
+        if wait_idle:
+            self._switch_process_warnings(wait_idle=True)
+        self._publish_live(token, project, expected=displaced)
+        _logger.info("Restored agy slot %s after saving a login from slot %s",
+                     wanted.number, actual.number)
+
+    def _archive_login(self, owner: AgyAccount, data: bytes) -> None:
+        folder = self._slot_dir(owner.storage_number) / "recovered"
+        self._ensure_dir(folder)
+        path = folder / f"{sha256(data).hexdigest()}.json"
+        if _read(path) != data:
+            atomic_write_bytes(path, data, follow_symlinks=False)
+        sync_directory(folder)
+        sync_directory(folder.parent)
+
+    def _rescue_displaced(self, owner: AgyAccount, displaced: bytes) -> None:
+        path = self._slot_dir(owner.storage_number) / TOKEN_NAME
+        backup = _read(path)
+        if backup == displaced:
+            return
+        found = _credential_expiry(displaced)
+        saved = _credential_expiry(backup) if backup is not None else None
+        # Preserve uncertain generations without rolling the slot backward.
+        # The project file could still belong to the selected account.
+        if found is not None and saved is not None and found > saved and _same(
+            token_email(backup), owner.email
+        ):
+            self._archive_login(owner, backup)
+            atomic_write_bytes(path, displaced)
+            sync_directory(path.parent)
+        else:
+            self._archive_login(owner, displaced)
+
+    def _save_outgoing(self, owner: AgyAccount, token: bytes, project: bytes | None) -> None:
+        path = self._slot_dir(owner.storage_number) / TOKEN_NAME
+        backup = _read(path)
+        if _same(token_email(backup), owner.email) and backup != token:
+            found, saved = _credential_expiry(token), _credential_expiry(backup)
+            if found is not None and saved is not None and found < saved:
+                self._archive_login(owner, token)
+                return
+            if found is None or saved is None or found == saved:
+                self._archive_login(owner, backup)
+        self._store_slot(owner.storage_number, token, project)
+        sync_directory(path.parent)
+
     def resolve(self, identifier: str, accounts: list[AgyAccount] | None = None) -> AgyAccount:
         """The slot named by number, alias or email."""
         accounts = self.accounts() if accounts is None else accounts
@@ -509,6 +642,7 @@ class AgyManager:
 
     def rows(self) -> list[dict]:
         """One JSON-ready row per slot, with ``active`` read from the live login."""
+        self.reconcile()
         live = self.live_email()
         result = []
         for a in self.accounts():
@@ -519,6 +653,7 @@ class AgyManager:
         return result
 
     def status(self) -> dict:
+        self.reconcile()
         live = self.live_email()
         has_file = self.live_token_path.exists()
         account = self._by_email(self.accounts(), live)
@@ -540,6 +675,7 @@ class AgyManager:
         self._require_default_live_home()
         normalized = self._check_alias(alias)
         with self._live_locked(), self._locked():
+            self._reconcile_locked(self.accounts())
             token = _read(self.live_token_path)
             email = token_email(token)
             if email is None:
@@ -547,7 +683,11 @@ class AgyManager:
                     "agy is not signed in (no account in "
                     f"{self.live_token_path}); sign in with agy first"
                 )
-            return self._save_login(email, token, _read(self.live_project_path), normalized)
+            selection = self._read_selection()
+            account, created = self._save_login(email, token, _read(self.live_project_path), normalized)
+            if selection is not None and selection != self._selection(account):
+                self._write_selection(self._selection(account))
+            return account, created
 
     def _save_login(
         self, email: str, token: bytes, project: bytes | None, alias: str | None,
@@ -570,12 +710,15 @@ class AgyManager:
             if existing is not None or _same(live, email):
                 self._require_default_live_home()
             if _same(live, email):
-                self._switch_process_warnings(force=False)
+                self._switch_process_warnings(wait_idle=True)
                 # Publish live first. If the slot update fails, the new login
                 # is still live and the next add or switch can save it.
-                self._publish_live(token, project)
+                self._publish_live(token, project, expected=live_token)
         if existing is not None:
-            self._store_slot(existing.storage_number, token, project, from_scratch=from_scratch)
+            if from_scratch:
+                self._store_slot(existing.storage_number, token, project, from_scratch=True)
+            else:
+                self._save_outgoing(existing, token, project)
             if alias is not None and existing.alias != alias:
                 existing.alias = alias
                 self._save_accounts(accounts)
@@ -717,39 +860,51 @@ class AgyManager:
             raise AgyError("No agy accounts enabled for rotation")
         return min(eligible, key=lambda a: rotation_order(a, current))
 
-    def _switch_process_warnings(self, *, force: bool) -> list[str]:
+    def _switch_process_warnings(self, *, wait_idle: bool) -> list[str]:
         pids = self._find_processes()
         if pids is None:
-            if force:
-                return ["Could not verify agy is stopped. Running processes may restore the old login."]
-            raise AgyProcessesBusy(
-                "Could not check for running agy processes; close agy before replacing the live login"
-            )
-        if pids and not force:
+            if wait_idle:
+                raise AgyProcessesBusy("Could not check for running agy processes with idle-only switching")
+            return ["Could not check for running agy processes. Restart existing sessions to ensure they use the selected login."]
+        if pids and wait_idle:
             raise AgyProcessesBusy(
                 f"{len(pids)} agy process(es) running (PID {', '.join(map(str, pids))}). "
                 "Close them before replacing the live login."
             )
         if pids:
             return [
-                f"{len(pids)} agy process(es) still running; they keep the old "
-                "account and may write it back. Restart them."
+                f"{len(pids)} agy process(es) still running. New sessions can read the "
+                "selected login. Restart existing sessions to ensure they use it."
             ]
         return []
 
+    def _saved_login(self, account: AgyAccount) -> tuple[bytes, bytes | None]:
+        slot = self._slot_dir(account.storage_number)
+        token = _read(slot / TOKEN_NAME)
+        if token is None or not _same(token_email(token), account.email):
+            raise AgyTargetUnavailable(
+                f"The saved login of agy Account {account.number} is missing, incomplete, "
+                "or belongs to another account; sign in again with `cswap agy login`"
+            )
+        return token, _read(slot / PROJECT_NAME)
+
     def switch(
         self, identifier: str | None = None, *, force: bool = False,
+        wait_idle: bool = False,
         expected: tuple[AgyAccount, AgyAccount] | None = None,
     ) -> dict:
         """Make a slot the live agy login. See the module docstring for the steps."""
         self._require_default_live_home()
+        if force and wait_idle:
+            raise AgyError("Choose either --wait-idle or --force")
         with self._live_locked(), self._locked():
             accounts = self.accounts()
+            self._reconcile_locked(accounts, wait_idle=wait_idle)
             target = (
                 self.next_account(accounts) if identifier is None
                 else self.resolve(identifier, accounts)
             )
-            warnings = self._switch_process_warnings(force=force)
+            warnings = self._switch_process_warnings(wait_idle=wait_idle)
             live_token = _read(self.live_token_path)
             live = token_email(live_token)
             if live_token is not None and live is None:
@@ -766,23 +921,23 @@ class AgyManager:
                     "discard its only copy. Save it first with `cswap agy add`."
                 )
             if outgoing is not None and outgoing.number == target.number:
-                self._store_slot(outgoing.storage_number, live_token, _read(self.live_project_path))
+                self._save_outgoing(outgoing, live_token, _read(self.live_project_path))
+                self._write_selection(self._selection(target))
                 return {"account": target, "changed": False, "warnings": warnings}
 
-            slot = self._slot_dir(target.storage_number)
-            token = _read(slot / TOKEN_NAME)
-            if token is None or not _same(token_email(token), target.email):
-                raise AgyTargetUnavailable(
-                    f"The saved login of agy Account {target.number} is missing, incomplete, "
-                    "or belongs to another account; sign in again with `cswap agy login`"
-                )
-            project = _read(slot / PROJECT_NAME)
+            token, project = self._saved_login(target)
             if outgoing is not None:
-                self._store_slot(outgoing.storage_number, live_token, _read(self.live_project_path))
-            warnings = self._switch_process_warnings(force=force) or warnings
-            if _read(self.live_token_path) != live_token:
-                raise AgyError("The live agy login changed during the switch; retry")
-            self._publish_live(token, project)
+                self._save_outgoing(outgoing, live_token, _read(self.live_project_path))
+            warnings = self._switch_process_warnings(wait_idle=wait_idle) or warnings
+            previous = self._read_selection()
+            try:
+                self._write_selection(self._selection(target))
+                self._publish_live(token, project, expected=live_token)
+            except (AgyError, OSError):
+                # A normal publication failure happens before the token rename.
+                # Leave intent recorded on interruption, when it may have committed.
+                self._write_selection(previous)
+                raise
             return {"account": target, "changed": True, "warnings": warnings}
 
     def _write_live_project(self, project: bytes | None) -> None:
@@ -792,7 +947,11 @@ class AgyManager:
             self.live_project_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(self.live_project_path, project)
 
-    def _publish_live(self, token: bytes, project: bytes | None) -> None:
+    def _publish_live(self, token: bytes, project: bytes | None, *, expected: bytes | None) -> None:
+        def verify_live() -> None:
+            if _read(self.live_token_path) != expected:
+                raise AgyError("The live agy login changed during publication; retry")
+
         previous_project = _read(self.live_project_path)
         self.live_token_path.parent.mkdir(parents=True, exist_ok=True)
         changed_project = False
@@ -800,15 +959,15 @@ class AgyManager:
             if project != previous_project:
                 self._write_live_project(project)
                 changed_project = True
-            atomic_write_bytes(self.live_token_path, token)
-        except (OSError, KeyboardInterrupt) as exc:
+            atomic_write_bytes(self.live_token_path, token, before_replace=verify_live)
+        except (AgyError, OSError, KeyboardInterrupt) as exc:
             if isinstance(exc, KeyboardInterrupt) and project != previous_project:
                 # A signal can arrive just after either rename has committed.
                 changed_project = (
                     _read(self.live_token_path) != token
                     and _read(self.live_project_path) == project
                 )
-            if changed_project:
+            if changed_project and _read(self.live_project_path) == project:
                 try:
                     self._write_live_project(previous_project)
                 except OSError as e:
@@ -852,6 +1011,8 @@ class AgyManager:
                     raise AgyError("No agy sign-in was completed; nothing was saved")
                 project = _read(paths.get_agy_cli_dir(scratch) / PROJECT_CACHE)
                 with self._live_locked(), self._locked():
+                    if not os.environ.get("ANTIGRAVITY_GEMINI_DIR"):
+                        self._reconcile_locked(self.accounts(), wait_idle=True)
                     result = self._save_login(email, token, project, normalized, from_scratch=True)
                 discard = True
                 return result
@@ -879,11 +1040,15 @@ class AgyManager:
         """
         self._require_default_live_home()
         with self._live_locked():
+            if self._read_selection() is not None:
+                with self._locked():
+                    self._reconcile_locked(self.accounts())
             attempted_at = time.time()
             account, email, rows = self._usage_locked()
             if account is not None:
                 try:
                     with self._locked():
+                        self._reconcile_locked(self.accounts())
                         self._record_quota(account, rows)
                         self._write_quota_json(self._poll_path, attempted_at)
                 except (AgyError, OSError):
@@ -969,7 +1134,7 @@ class AgyManager:
             self._write_quota_json(self._quota_path(current), gemini)
 
     def auto_snapshot(
-        self, *, now: float, interval: float, dry_run: bool
+        self, *, now: float, interval: float, dry_run: bool, wait_idle: bool = False
     ) -> tuple[AgyAccount | None, list[AgyAccount]]:
         """Refresh only the managed live login, with one attempt per interval.
 
@@ -977,22 +1142,29 @@ class AgyManager:
         still backs off. The live lock spans the fetch. The store lock covers
         only reservation and persistence.
         """
+        if not dry_run:
+            self.reconcile(wait_idle=wait_idle)
         accounts = self.accounts()
         active = self._by_email(accounts, self.live_email()) if accounts else None
-        if dry_run or active is None or not self._poll_due(now, interval):
+        if dry_run:
+            drift = self._selection_change(accounts) if accounts else None
+            return drift[0] if drift is not None else active, accounts
+        if active is None or not self._poll_due(now, interval):
             return active, accounts
         with self._live_locked():
             with self._locked():
                 accounts = self.accounts()
+                self._reconcile_locked(accounts, wait_idle=wait_idle)
                 active = self._by_email(accounts, self.live_email())
                 if active is None or not self._poll_due(now, interval):
                     return active, accounts
                 self._write_quota_json(self._poll_path, now)
             checked, _, rows = self._usage_locked()
             with self._locked():
+                accounts = self.accounts()
+                self._reconcile_locked(accounts, wait_idle=wait_idle)
                 if checked is not None:
                     self._record_quota(checked, rows)
-                accounts = self.accounts()
                 return self._by_email(accounts, self.live_email()), accounts
 
     def _poll_due(self, now: float, interval: float) -> bool:

@@ -93,6 +93,7 @@ class AgyAutoSwitchSettings:
     """Opt-in policy for Gemini quota under `cswap auto`."""
 
     enabled: bool = False
+    require_idle: bool = False
     threshold: float = AutoSwitchSettings.threshold
     weekly_threshold: float | None = None
     interval_seconds: float = AGY_QUOTA_INTERVAL_S
@@ -238,6 +239,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "agy.autoswitch", "enabled", "enabled", "bool",
             help="Allow cswap auto to switch saved agy accounts",
+        ),
+        SettingSpec(
+            "agy.autoswitch", "requireIdle", "require_idle", "bool",
+            help="Wait until agy is stopped before auto-switching or restoring the selected login",
         ),
         SettingSpec(
             "agy.autoswitch", "threshold", "threshold", "float", 40.0, 99.9,
