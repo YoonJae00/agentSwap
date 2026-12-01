@@ -780,13 +780,20 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+class _AgyArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse includes unrecognized values, which may be account emails.
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: invalid agy arguments (see --help)\n")
+
+
 def _agy_command(argv: list[str]) -> None:
     """Handle `cswap agy <command>`: Antigravity CLI accounts.
 
     Kept apart from the Claude Code commands and their storage; the slots and
     the switch rules are described in ``claude_swap.agy``.
     """
-    parser = argparse.ArgumentParser(
+    parser = _AgyArgumentParser(
         prog=f"{_prog_name()} agy",
         description=(
             "Keep several Antigravity CLI (agy) logins and switch the one agy "
@@ -814,7 +821,7 @@ Examples:
     p_login = sub.add_parser(
         "login",
         help="Sign in to another account in a scratch profile and save it "
-        "(the live login stays)",
+        "(refreshes the live login when it is the same account)",
     )
     p_login.add_argument("--alias", help="Short name for the account")
     p_switch = sub.add_parser("switch", help="Make a saved account the live agy login")
@@ -880,7 +887,9 @@ Examples:
             else:
                 print(f"agy: {state['email']} {muted('(not saved; run `cswap agy add`)')}")
             running = state["runningProcesses"]
-            if running:
+            if running is None:
+                print(muted("Could not check for running agy processes"))
+            elif running:
                 print(muted(f"{running} agy process(es) running"))
         elif action == "add":
             account, created = manager.add(args.alias)
@@ -890,7 +899,8 @@ Examples:
             print(
                 dimmed(
                     "Starting agy in a scratch profile. Sign in, then quit agy "
-                    "(/exit or Ctrl-C). Your current agy login is not touched."
+                    "(/exit or Ctrl-C). Close other agy processes if signing in again "
+                    "to the active account."
                 )
             )
             account, created = manager.login(args.alias)
@@ -920,15 +930,17 @@ Examples:
             else:
                 print(f"agy is already signed in to {account.label()}")
         elif action == "remove":
-            account = manager.resolve(args.account)
-            if not args.yes:
+            if args.yes:
+                account = manager.remove(args.account)
+            else:
+                account = manager.resolve(args.account)
                 if not sys.stdin.isatty():
                     raise AgyError("Pass --yes to remove without a prompt")
                 answer = input(f"Remove agy {account.label()}? [y/N] ").strip().lower()
                 if answer not in ("y", "yes"):
                     print(dimmed("Cancelled"))
                     return
-            account = manager.remove(str(account.number))
+                account = manager.remove(str(account.number), expected=account)
             print(f"{accent('Removed')} agy {account.label()}")
         elif action == "alias":
             account = manager.set_alias(args.account, None if args.unset else args.alias_name)
@@ -961,7 +973,9 @@ Examples:
                     when = datetime.fromisoformat(row.resets_at.replace("Z", "+00:00"))
                     reset = muted(f"  resets {when.astimezone():%m-%d %H:%M}")
                 print(f"  {name}: {row.used_percent:.0f}% used{reset}")
-    except (AgyError, OSError) as e:
+    except (ClaudeSwitchError, OSError) as e:
+        if isinstance(e, OSError):
+            e = AgyError("Could not read or write agy account data")
         if want_json:
             print(json.dumps(error_envelope(e), indent=2))
         else:

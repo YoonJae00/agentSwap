@@ -26,7 +26,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
-- `agy.py`: `AgyManager`, behind `cswap agy`. Slots, switch and quota reading for the Antigravity CLI. It shares only `paths.py`, `fsutil.py` and `locking.py` with the Claude Code side and has its own storage and lock.
+- `agy.py`: `AgyManager`, behind `cswap agy`. Slots, switch and quota reading for the Antigravity CLI. It shares backup-root migration with Claude Code and coordinates its own locks with `purge`.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 
 **Storage and platform.** Leaf modules that the core calls.
@@ -65,7 +65,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
-| `agy/` | `agy.py` | The agy slots (`accounts.json`, `slots/<num>/`) and its own lock |
+| `agy/` | `agy.py` | The agy slots (`accounts.json`, `slots/<num>/`) and scratch sign-in homes |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
 
 ## Flows that cross modules
@@ -93,6 +93,8 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.
 
 Read next: the module docstring of `claude_locks.py`, and the docstring of `_classify_outgoing_credential`.
+
+agy uses a separate store lock. Its sign-in lock protects the scratch profile while agy runs, and it takes the store lock for local I/O only. Purge takes both locks in that order. Both lock files sit beside the backup root so purge keeps their identity across runs.
 
 ### Token refresh
 

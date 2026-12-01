@@ -31,6 +31,7 @@ import stat
 from pathlib import Path
 
 from claude_swap.exceptions import MigrationError
+from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 
 LEGACY_BACKUP_DIRNAME = ".claude-swap-backup"
@@ -208,12 +209,13 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     """Move the legacy backup directory to ``target`` if needed.
 
     Uses ``shutil.move`` (atomic ``rename`` on same FS; copy + unlink across
-    FS) guarded by a ``<target>.migrating`` flag file. Touching the flag
+    FS) serialized across callers by a sibling lock and guarded by a
+    ``<target>.migrating`` flag file. Touching the flag
     *before* the move and removing it *after* lets us tell an interrupted
     migration apart from a foreign collision on the next run:
 
     * Flag present, legacy still there → resume (discard any partial target
-      and retry).
+      and retry). If it contains agy data, keep both trees for recovery.
     * Flag present, legacy gone → previous run completed but didn't get to
       clean the flag; just unlink it.
     * No flag, both paths exist → genuine collision, refuse — *unless* the
@@ -243,28 +245,41 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         flag.unlink(missing_ok=True)
         return False
 
+    lock = FileLock(flag.with_suffix(".migration.lock"))
     try:
-        if flag.exists():
-            # Prior run was interrupted before completion. Discard any
-            # (potentially partial) target and retry the move from legacy.
-            if target.exists():
-                shutil.rmtree(target)
-        elif target.exists():
-            if _target_has_meaningful_data(target):
-                raise MigrationError(
-                    f"Both legacy ({legacy}) and new ({target}) backup paths exist. "
-                    f"Refusing to merge or overwrite — inspect both and remove the "
-                    f"stale one manually before re-running."
-                )
-            _wipe_throwaway_artifacts(target)
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        flag.touch()
-        shutil.move(legacy, target)
-        flag.unlink()
+        if not lock.acquire():
+            raise MigrationError("Another backup migration is running; try again")
+        return _migrate_pending_legacy(legacy, target, flag)
     except OSError as exc:
-        raise MigrationError(
-            f"Migration of {legacy} → {target} failed: {exc}"
-        ) from exc
+        raise MigrationError(f"Migration of {legacy} → {target} failed: {exc}") from exc
+    finally:
+        lock.release()
 
+
+def _migrate_pending_legacy(legacy: Path, target: Path, flag: Path) -> bool:
+    if not legacy.exists():
+        flag.unlink(missing_ok=True)
+        return False
+
+    if flag.exists():
+        if os.path.lexists(target / "agy"):
+            raise MigrationError(
+                f"Interrupted migration from {legacy} found agy data in {target}. "
+                "Both backups were kept for recovery."
+            )
+        if target.exists():
+            shutil.rmtree(target)
+    elif target.exists():
+        if _target_has_meaningful_data(target):
+            raise MigrationError(
+                f"Both legacy ({legacy}) and new ({target}) backup paths exist. "
+                f"Refusing to merge or overwrite — inspect both and remove the "
+                f"stale one manually before re-running."
+            )
+        _wipe_throwaway_artifacts(target)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    flag.touch()
+    shutil.move(legacy, target)
+    flag.unlink()
     return True

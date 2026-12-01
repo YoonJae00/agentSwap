@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
 
-from claude_swap import cli, paths
+from claude_swap import agy as agy_module, cli, paths
 from claude_swap.agy import AgyError, AgyManager, parse_quota, token_email
+from claude_swap.exceptions import MigrationError
+from claude_swap.models import Platform
+from claude_swap.switcher import ClaudeAccountSwitcher
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake agy is a POSIX script")
 
@@ -243,7 +250,8 @@ def test_login_runs_agy_in_scratch_home_and_saves_new_slot(temp_home, tmp_path):
         d = home / ".gemini" / "antigravity-cli"
         (d / "cache").mkdir(parents=True)
         (d / "antigravity-oauth-token").write_text(json.dumps(
-            {"token": {"refresh_token": "NEW"}, "id_token_email": "new@example.com"}))
+            {"token": {"access_token": "ACCESS", "refresh_token": "NEW"},
+             "id_token_email": "new@example.com"}))
         (d / "cache" / "default_project_id.txt").write_text("proj-new")
         """,
     )
@@ -360,3 +368,358 @@ def test_agy_commands_leave_claude_data_alone(temp_home, capsys):
     assert sorted(p.name for p in root.iterdir()) == ["agy"]
     assert not (temp_home / ".claude.json").exists()
     assert sorted(p.relative_to(temp_home) for p in (temp_home / ".claude").rglob("*")) == claude_before
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_agy_add_preserves_legacy_claude_slots_and_list_json(
+    temp_home, monkeypatch, capsys, interrupted
+):
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    monkeypatch.setenv("XDG_DATA_HOME", str(temp_home / "xdg"))
+    legacy = paths.get_legacy_backup_root()
+    root = paths.get_backup_root()
+    roster = {"activeAccountNumber": 1, "sequence": [1, 2], "accounts": {}}
+    backups = {}
+    for number in (1, 2):
+        email = f"claude{number}@example.com"
+        identity = {"emailAddress": email, "accountUuid": f"user-{number}"}
+        roster["accounts"][str(number)] = {
+            "email": email, "uuid": f"user-{number}", "organizationUuid": "",
+        }
+        backups[f"configs/.claude-config-{number}-{email}.json"] = json.dumps(
+            {"oauthAccount": identity}
+        ).encode()
+        backups[f"credentials/.creds-{number}-{email}.enc"] = base64.b64encode(
+            json.dumps({"claudeAiOauth": {"accessToken": f"fake-claude-{number}"}}).encode()
+        )
+    backups["sequence.json"] = json.dumps(roster).encode()
+    for name, data in backups.items():
+        path = legacy / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    config = temp_home / ".claude.json"
+    config.write_bytes(backups["configs/.claude-config-1-claude1@example.com.json"])
+    creds = temp_home / ".claude" / ".credentials.json"
+    creds.write_bytes(base64.b64decode(backups["credentials/.creds-1-claude1@example.com.enc"]))
+    live_before = config.read_bytes(), creds.read_bytes()
+    if interrupted:
+        root.mkdir(parents=True)
+        (root / "sequence.json").write_text("partial copy")
+        paths.migration_flag_for(root).touch()
+
+    _sign_in(temp_home, "agy@example.com", "AGY")
+    assert _run_cli(["agy", "add"], capsys)[0] == 0
+    assert not legacy.exists()
+    assert not paths.migration_flag_for(root).exists()
+    assert (root / "agy" / "slots" / "1" / "oauth-token").is_file()
+    assert all((root / name).read_bytes() == data for name, data in backups.items())
+
+    with patch("claude_swap.update_check.check_for_update", return_value=None):
+        code, out, err = _run_cli(["list", "--json"], capsys)
+    assert code == 0, err
+    data = json.loads(out)
+    assert data["schemaVersion"] == 1
+    assert data["activeAccountNumber"] == 1
+    assert [row["email"] for row in data["accounts"]] == [
+        "claude1@example.com", "claude2@example.com",
+    ]
+    assert all((root / name).read_bytes() == value for name, value in backups.items())
+    assert (config.read_bytes(), creds.read_bytes()) == live_before
+
+
+def test_agy_and_claude_serialize_pending_backup_migration(temp_home, monkeypatch):
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    legacy = paths.get_legacy_backup_root()
+    legacy.mkdir()
+    (legacy / "sequence.json").write_text("legacy roster")
+    root = paths.get_backup_root()
+    _sign_in(temp_home, "agy@example.com", "AGY")
+    manager = AgyManager(home=temp_home, process_finder=lambda: [])
+    move = paths.shutil.move
+    copying = Event()
+    release = Event()
+
+    def paused_move(source, target):
+        if copying.is_set():
+            raise OSError("concurrent migration")
+        target.mkdir()
+        copying.set()
+        assert release.wait(5)
+        target.rmdir()
+        return move(source, target)
+
+    with patch.object(paths.shutil, "move", side_effect=paused_move), ThreadPoolExecutor(2) as pool:
+        agy = pool.submit(manager.add)
+        try:
+            assert copying.wait(5)
+            claude = pool.submit(paths.migrate_legacy_backup_dir, root)
+            with pytest.raises(TimeoutError):
+                claude.result(timeout=0.2)
+        finally:
+            release.set()
+        assert agy.result()[1]
+        assert claude.result() is False
+    assert (root / "sequence.json").read_text() == "legacy roster"
+
+
+def test_migration_resume_refuses_to_discard_preexisting_agy_data(temp_home, monkeypatch):
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    legacy = paths.get_legacy_backup_root()
+    legacy.mkdir()
+    (legacy / "sequence.json").write_text("legacy roster")
+    root = paths.get_backup_root()
+    existing = root / "agy" / "slots" / "1" / "oauth-token"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(_token("a@example.com", "A1"))
+    paths.migration_flag_for(root).touch()
+
+    with pytest.raises(MigrationError):
+        paths.migrate_legacy_backup_dir(root)
+    assert (legacy / "sequence.json").read_text() == "legacy roster"
+    assert existing.read_bytes() == _token("a@example.com", "A1")
+
+
+def test_switch_cannot_overwrite_new_login_for_active_account(manager, temp_home):
+    _two_accounts(manager, temp_home)
+
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "b@example.com", "B2", project="proj-b")
+
+    with patch.object(manager, "agy_bin", return_value="fake-agy"), \
+         patch.object(agy_module.subprocess, "run", side_effect=sign_in):
+        account, created = manager.login()
+    assert account.number == 2 and not created
+    assert _live(temp_home) == _token("b@example.com", "B2")
+    manager.switch("1")
+    manager.switch("2")
+    assert _live(temp_home) == _token("b@example.com", "B2")
+    assert _project(temp_home).read_text() == "proj-b"
+
+
+def test_active_relogin_retains_scratch_if_agy_still_running(manager, temp_home):
+    _two_accounts(manager, temp_home)
+
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "b@example.com", "B2")
+
+    with patch.object(manager, "agy_bin", return_value="fake-agy"), \
+         patch.object(agy_module.subprocess, "run", side_effect=sign_in), \
+         patch.object(manager, "_find_processes", return_value=[4242]):
+        with pytest.raises(AgyError, match="Sign-in kept"):
+            manager.login()
+    scratch, = manager.backup_dir.glob("signin-*")
+    assert _live(scratch) == _token("b@example.com", "B2")
+    assert _live(temp_home) == _token("b@example.com", "B1")
+    assert (manager.backup_dir / "slots" / "2" / "oauth-token").read_bytes() == _live(temp_home)
+
+
+def test_unindexed_login_survives_next_add(manager, temp_home):
+    _sign_in(temp_home, "a@example.com", "A1")
+    with patch.object(manager, "_save_accounts", side_effect=OSError("index write failed")):
+        with pytest.raises((AgyError, OSError)):
+            manager.add()
+    orphan = manager.backup_dir / "slots" / "1" / "oauth-token"
+    assert orphan.read_bytes() == _token("a@example.com", "A1")
+    _sign_in(temp_home, "b@example.com", "B1")
+    account, created = manager.add()
+    assert created and account.number != 1
+    assert orphan.read_bytes() == _token("a@example.com", "A1")
+
+
+@pytest.mark.parametrize("malformed_slot", ["live", "target"])
+def test_switch_refuses_incomplete_tokens(manager, temp_home, malformed_slot):
+    _two_accounts(manager, temp_home)
+    outgoing = manager.backup_dir / "slots" / "2" / "oauth-token"
+    before = outgoing.read_bytes()
+    if malformed_slot == "live":
+        manager.live_token_path.write_bytes(b'{"id_token_email":"b@example.com"}')
+    else:
+        target = manager.backup_dir / "slots" / "1" / "oauth-token"
+        target.write_bytes(b'{"id_token_email":"a@example.com","token":{}}')
+    live = _live(temp_home)
+    with pytest.raises(AgyError):
+        manager.switch("1")
+    assert outgoing.read_bytes() == before
+    assert _live(temp_home) == live
+
+
+def test_switch_checks_processes_after_acquiring_lock(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    locked = manager._locked
+    pids = []
+
+    @contextmanager
+    def start_agy_when_lock_is_taken():
+        with locked():
+            pids.append(4242)
+            yield
+
+    with patch.object(manager, "_locked", start_agy_when_lock_is_taken), \
+         patch.object(manager, "_find_processes", side_effect=lambda: pids.copy()):
+        with pytest.raises(AgyError, match="4242"):
+            manager.switch("1")
+    assert token_email(_live(temp_home)) == "b@example.com"
+
+
+def test_unknown_process_state_requires_force_and_warns(temp_home):
+    with patch.object(agy_module.sys, "platform", "win32"):
+        assert agy_module.find_agy_processes() is None
+    manager = AgyManager(home=temp_home, process_finder=lambda: None)
+    _two_accounts(manager, temp_home)
+    with pytest.raises(AgyError, match="Could not check"):
+        manager.switch("1")
+    assert manager.switch("1", force=True)["warnings"]
+
+
+@pytest.mark.parametrize("replacement", ["b@example.com", "c@example.com"])
+def test_remove_rejects_slot_reassigned_during_confirmation(manager, temp_home, capsys, replacement):
+    _two_accounts(manager, temp_home)
+
+    def replace_slot(prompt):
+        manager.remove("2")
+        _sign_in(temp_home, replacement, "NEW")
+        assert manager.add()[0].number == 2
+        return "y"
+
+    with patch.object(sys.stdin, "isatty", return_value=True), \
+         patch("builtins.input", side_effect=replace_slot):
+        assert _run_cli(["agy", "remove", "2"], capsys)[0] == 1
+    assert manager.resolve("2").email == replacement
+    assert (manager.backup_dir / "slots" / "2" / "oauth-token").read_bytes() == _live(temp_home)
+
+
+@pytest.mark.parametrize(
+    "failure", ["read-project", "write-project", "write-token", "write-token-interrupted"]
+)
+def test_switch_keeps_live_token_and_project_together_on_failure(manager, temp_home, failure):
+    _two_accounts(manager, temp_home)
+    _project(temp_home).write_text("proj-b")
+    token_before = _live(temp_home)
+    project_before = _project(temp_home).read_bytes()
+    target_project = manager.backup_dir / "slots" / "1" / agy_module.PROJECT_NAME
+    read = agy_module._read
+    write = agy_module.atomic_write_bytes
+    failed = False
+
+    def read_file(path):
+        if failure == "read-project" and path == target_project:
+            raise OSError("cannot read target project")
+        return read(path)
+
+    def write_file(path, data, **kwargs):
+        nonlocal failed
+        if failure == "write-token-interrupted" and path == manager.live_token_path:
+            raise KeyboardInterrupt
+        if not failed and (
+            (failure == "write-project" and path == manager.live_project_path)
+            or (failure == "write-token" and path == manager.live_token_path)
+        ):
+            failed = True
+            raise OSError("cannot publish live file")
+        return write(path, data, **kwargs)
+
+    with patch.object(agy_module, "_read", side_effect=read_file), \
+         patch.object(agy_module, "atomic_write_bytes", side_effect=write_file):
+        expected = KeyboardInterrupt if failure == "write-token-interrupted" else (AgyError, OSError)
+        with pytest.raises(expected):
+            manager.switch("1")
+    assert _live(temp_home) == token_before
+    assert _project(temp_home).read_bytes() == project_before
+
+
+def test_live_commands_reject_redirected_agy_home(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+    before = _live(temp_home)
+    monkeypatch.setenv("ANTIGRAVITY_GEMINI_DIR", str(temp_home / "redirected"))
+    with patch.object(manager, "agy_bin") as binary, \
+         patch.object(agy_module.subprocess, "run") as run:
+        for operation in (manager.add, manager.rows, manager.status, manager.usage,
+                          lambda: manager.switch("1", force=True)):
+            with pytest.raises(AgyError, match="ANTIGRAVITY_GEMINI_DIR"):
+                operation()
+        binary.assert_not_called()
+        run.assert_not_called()
+    assert _live(temp_home) == before
+
+
+def test_purge_refuses_during_agy_login_then_removes_backups(manager, temp_home):
+    switcher = ClaudeAccountSwitcher()
+    _sign_in(temp_home, "a@example.com", "A1")
+    manager.add()
+    before = _live(temp_home)
+
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "b@example.com", "B1")
+        scratch_token = paths.get_agy_token_path(cwd)
+        with patch("builtins.input", return_value="y"):
+            with pytest.raises(AgyError, match="agy"):
+                switcher.purge()
+        assert scratch_token.is_file()
+
+    with patch.object(manager, "agy_bin", return_value="fake-agy"), \
+         patch.object(agy_module.subprocess, "run", side_effect=sign_in):
+        manager.login()
+    assert manager.resolve("2").email == "b@example.com"
+    with patch("builtins.input", return_value="y"):
+        switcher.purge()
+    assert not manager.backup_dir.exists()
+    assert _live(temp_home) == before
+
+
+@posix_only
+def test_login_child_does_not_inherit_ignored_sigint(temp_home, tmp_path):
+    agy = _fake_agy(
+        tmp_path,
+        """
+        import json, os, pathlib, signal
+        assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN
+        directory = pathlib.Path.home() / ".gemini" / "antigravity-cli"
+        directory.mkdir(parents=True)
+        (directory / "antigravity-oauth-token").write_text(json.dumps(
+            {"token": {"access_token": "A", "refresh_token": "R"}, "id_token_email": "a@example.com"}))
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("SIGINT should have ended agy")
+        """,
+    )
+    manager = AgyManager(home=temp_home, agy_bin=agy, process_finder=lambda: [])
+    assert manager.login()[1]
+    assert not list(manager.backup_dir.glob("signin-*"))
+
+
+def test_login_reports_scratch_cleanup_failure(manager, temp_home):
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "a@example.com", "A1")
+
+    def cannot_remove_scratch(path, *, ignore_errors=False):
+        if not ignore_errors:
+            raise PermissionError("scratch cleanup failed")
+
+    with patch.object(manager, "agy_bin", return_value="fake-agy"), \
+         patch.object(agy_module.subprocess, "run", side_effect=sign_in), \
+         patch.object(agy_module.shutil, "rmtree", side_effect=cannot_remove_scratch):
+        with pytest.raises(AgyError, match="remove.*scratch"):
+            manager.login()
+    assert manager.resolve("1").email == "a@example.com"
+
+
+def test_agy_errors_redact_email_and_quota_rejects_untrusted_labels(manager, temp_home, capsys):
+    _two_accounts(manager, temp_home)
+    secret_email = "a@example.com"
+    for argv in (["agy", "switch", "unknown@example.com", "--json"],
+                 ["agy", "alias", "2", "work"]):
+        code, out, err = _run_cli(argv, capsys)
+        assert code == 1
+        assert "@example.com" not in out + err
+
+    slot = manager.backup_dir / "slots" / "1" / "oauth-token"
+    slot.write_bytes(_token("unexpected@example.com", "SECRET"))
+    with patch.object(agy_module, "find_agy_processes", return_value=[]):
+        code, out, err = _run_cli(["agy", "switch", "1", "--json"], capsys)
+    assert code == 1
+    assert secret_email not in out + err and "SECRET" not in out + err
+    quota = f"{secret_email}\tACCESS-SECRET\t50%\t2026-12-08T07:10:49Z"
+    assert parse_quota(quota) == []
+
+    code, out, err = _run_cli(["agy", "switch", "1", secret_email], capsys)
+    assert code == 2
+    assert secret_email not in out + err
