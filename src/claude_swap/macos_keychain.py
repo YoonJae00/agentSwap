@@ -218,9 +218,10 @@ def set_password(service: str, account: str, password: str) -> None:
 def set_password_stdin_only(service: str, account: str, password: str) -> None:
     """Create or update a generic-password item via ``security -i`` stdin only.
 
-    Writes ``-w`` (printable single-line ASCII) rather than hex ``-X`` so larger
-    JSON tokens fit within ``security -i``'s 4096-byte stdin buffer, and refuses
-    rather than falling back to process argv (which exposes secrets to ``ps``).
+    Writes ``-w`` (single-line printable ASCII) via ``security -i`` stdin and
+    refuses rather than falling back to process argv (which exposes secrets to
+    ``ps``). Callers should prefer quote-free encodings such as
+    ``go-keyring-base64:...`` and verify the written value via ``get_password``.
     """
     if not password or any(ord(ch) < 32 or ord(ch) >= 127 for ch in password):
         raise KeychainError(

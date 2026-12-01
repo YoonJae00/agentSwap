@@ -41,10 +41,12 @@ How cswap manages the live login per host:
   :mod:`claude_swap.macos_keychain` (``/usr/bin/security``), decoding
   ``go-keyring-base64:``, hex or raw UTF-8, and falls back to the token file
   when no Keychain item exists (or over SSH if Keychain is locked). Switching
-  publishes to the same backend it read from; Keychain writes use stdin-only
-  ``security -i`` (``-w``, never falling back to argv) and only unlink a stale
-  file after verifying its bytes match the published/slot copy or rescuing a
-  distinct managed copy into its owning slot.
+  publishes to the same backend it read from; Keychain writes encode with
+  ``go-keyring-base64:`` (quote- and escape-free, native to
+  ``zalando/go-keyring``) over stdin-only ``security -i`` (``-w``, never
+  falling back to argv), read back the written item to verify exact equality
+  (restoring the previous Keychain value and rolling back on mismatch), and
+  best-effort clean up any stale file after verifying or rescuing its copy.
 - **Linux Secret Service**: probes ``NameHasOwner`` and
   ``ListActivatableNames`` for ``org.freedesktop.secrets`` (cached per manager)
   when D-Bus is present (not SSH/container/WSL/marker/force-file). Active or
@@ -119,7 +121,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -151,7 +152,6 @@ _GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
 _FORCE_FILE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _MAX_RECOVERED_PER_SLOT = 5
 _SECRET_SERVICE_CACHE_TTL_S = 300.0
-_REAL_SUBPROCESS_RUN = subprocess.run
 # Environment variables in agy 1.5.21 that point it at another state directory
 # or project; a scratch sign-in drops them so it cannot reach the real ones.
 _REDIRECTING_ENV = ("ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_PROJECT_ID", "GEMINI_DEFAULT_PROJECT")
@@ -424,19 +424,23 @@ def _decode_macos_keychain_token(raw: str) -> bytes:
 
 
 def _encode_macos_keychain_token(data: bytes) -> str:
-    """Encode token bytes as single-line printable ASCII for ``/usr/bin/security``.
+    """Encode token bytes as ``go-keyring-base64:<std-b64>`` for ``/usr/bin/security``.
 
-    Single-line printable ASCII JSON round-trips verbatim through
-    ``security find-generic-password -w`` (never hex-wrapped) and is accepted
-    by both ``zalando/go-keyring`` (which passes non-prefixed strings through)
-    and raw JSON readers.
+    Uses ``zalando/go-keyring``'s native macOS encoding, which contains only
+    ``[A-Za-z0-9+/=:-]`` — no quotes, backslashes, whitespace or control chars
+    — so ``security -i`` ``-w`` never depends on quote-escaping semantics and
+    ``security find-generic-password -w`` returns the exact string verbatim.
+    Preserves ``data`` verbatim unless compacting pretty JSON is needed to fit
+    within ``security -i``'s stdin line buffer.
     """
-    if data and all(32 <= byte < 127 for byte in data):
-        return data.decode("ascii")
+    encoded = _GO_KEYRING_B64_PREFIX + base64.b64encode(data).decode("ascii")
+    if len(encoded) <= macos_keychain.SECURITY_STDIN_LINE_LIMIT - 128:
+        return encoded
     obj = _parse_login(data)
     if obj:
-        return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
-    return _GO_KEYRING_B64_PREFIX + base64.b64encode(data).decode("ascii")
+        compact = json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        return _GO_KEYRING_B64_PREFIX + base64.b64encode(compact).decode("ascii")
+    return encoded
 
 
 def _same(a: str | None, b: str | None) -> bool:
@@ -566,8 +570,6 @@ class AgyManager:
         self._secret_service_checker = secret_service_checker
         self._secret_service_state_fn = secret_service_state
         self._secret_service_cache: tuple[tuple, float, str] | None = None
-        self._quota_proc_lock = threading.Lock()
-        self._active_quota_proc: subprocess.Popen | None = None
 
     # -- paths ---------------------------------------------------------------
 
@@ -1425,12 +1427,16 @@ class AgyManager:
             previous = self._read_selection()
             try:
                 self._write_selection(self._selection(target))
-                self._publish_live(token, project, expected=live_token, backend=live_backend)
+                publish_warnings = self._publish_live(
+                    token, project, expected=live_token, backend=live_backend
+                )
             except (AgyError, OSError):
                 # A normal publication failure happens before replacement.
                 # Leave intent recorded on Ctrl-C, when it may have committed.
                 self._write_selection(previous)
                 raise
+            if publish_warnings:
+                warnings = [*warnings, *publish_warnings]
             return {"account": target, "changed": True, "warnings": warnings}
 
     def _write_live_project(self, project: bytes | None) -> None:
@@ -1447,7 +1453,7 @@ class AgyManager:
         *,
         expected: bytes | None,
         backend: str | None = None,
-    ) -> None:
+    ) -> list[str]:
         if backend is None:
             _, backend = self._read_live_login()
         use_keychain = backend == "keychain" and self._uses_macos_keychain()
@@ -1458,8 +1464,7 @@ class AgyManager:
                 use_keychain = False
 
         if use_keychain:
-            self._publish_live_keychain(token, project, expected=expected)
-            return
+            return self._publish_live_keychain(token, project, expected=expected)
 
         def verify_live() -> None:
             if _read(self.live_token_path) != expected:
@@ -1488,23 +1493,57 @@ class AgyManager:
                         "Could not restore the previous agy project cache after a failed switch"
                     ) from e
             raise
+        return []
+
+    @staticmethod
+    def _restore_keychain_value(previous_raw: str | None) -> bool:
+        try:
+            if previous_raw is None:
+                macos_keychain.delete_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            else:
+                try:
+                    macos_keychain.set_password_stdin_only(
+                        KEYRING_SERVICE, KEYRING_ACCOUNT, previous_raw
+                    )
+                except macos_keychain.KeychainError:
+                    # Previous item may have been non-ASCII/multiline/oversized
+                    # from an external writer; fall back to hex writer to restore it.
+                    macos_keychain.set_password(
+                        KEYRING_SERVICE, KEYRING_ACCOUNT, previous_raw
+                    )
+            return True
+        except macos_keychain.KEYCHAIN_ERRORS:
+            return False
 
     def _publish_live_keychain(
         self, token: bytes, project: bytes | None, *, expected: bytes | None
-    ) -> None:
+    ) -> list[str]:
         encoded = _encode_macos_keychain_token(token)
         stale_file = _read(self.live_token_path)
         previous_project = _read(self.live_project_path)
         changed_project = False
         try:
-            current, _ = self._read_live_login()
+            try:
+                previous_raw = macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            except macos_keychain.KEYCHAIN_ERRORS as exc:
+                raise AgyError(
+                    "Cannot read the agy login from macOS Keychain (locked or unavailable). "
+                    "Unlock Keychain or set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1."
+                ) from exc
+            current = _decode_macos_keychain_token(previous_raw) if previous_raw else None
             if current != expected:
                 raise AgyError("The live agy login changed during publication; retry")
             if project != previous_project:
                 self._write_live_project(project)
                 changed_project = True
-            current, _ = self._read_live_login()
-            if current != expected:
+            try:
+                recheck_raw = macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            except macos_keychain.KEYCHAIN_ERRORS as exc:
+                raise AgyError(
+                    "Cannot read the agy login from macOS Keychain (locked or unavailable)."
+                ) from exc
+            recheck = _decode_macos_keychain_token(recheck_raw) if recheck_raw else None
+            if recheck != expected:
                 raise AgyError("The live agy login changed during publication; retry")
             try:
                 macos_keychain.set_password_stdin_only(KEYRING_SERVICE, KEYRING_ACCOUNT, encoded)
@@ -1512,11 +1551,35 @@ class AgyManager:
                 raise AgyError(
                     "Could not write the agy login to macOS Keychain (locked, unavailable, or oversized)"
                 ) from exc
+            # Mandatory read-back verification: ensure macOS `security -i` stored
+            # the exact encoded value; on mismatch restore previous_raw and abort.
+            try:
+                readback = macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            except macos_keychain.KEYCHAIN_ERRORS as exc:
+                restored = self._restore_keychain_value(previous_raw)
+                detail = (
+                    "restored previous login"
+                    if restored
+                    else "could not restore previous Keychain item"
+                )
+                raise AgyError(
+                    f"Could not verify the agy login written to macOS Keychain ({detail})"
+                ) from exc
+            if readback != encoded:
+                restored = self._restore_keychain_value(previous_raw)
+                detail = (
+                    "restored previous login"
+                    if restored
+                    else "could not restore previous Keychain item"
+                )
+                raise AgyError(
+                    f"macOS Keychain write verification failed (read-back mismatch); {detail}"
+                )
         except (AgyError, OSError, KeyboardInterrupt) as exc:
             if isinstance(exc, KeyboardInterrupt) and project != previous_project:
                 try:
-                    committed = self._read_live_login()[0] == token
-                except AgyError:
+                    committed = macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT) == encoded
+                except macos_keychain.KEYCHAIN_ERRORS:
                     committed = False
                 changed_project = not committed and _read(self.live_project_path) == project
             if changed_project and _read(self.live_project_path) == project:
@@ -1527,21 +1590,37 @@ class AgyManager:
                         "Could not restore the previous agy project cache after a failed switch"
                     ) from e
             raise
-        # Mirror agy's purgeTokenStorage(file) after a Keychain write without
-        # ever discarding an unreadable file, an unsaved account, or a distinct
-        # credential copy that has not yet been preserved in its owning slot.
-        if stale_file is not None and _read(self.live_token_path) == stale_file:
-            if stale_file == expected or stale_file == token:
-                self.live_token_path.unlink(missing_ok=True)
-            else:
-                file_email = token_email(stale_file)
-                owner = self._by_email(self.accounts(), file_email) if file_email is not None else None
-                if owner is not None:
-                    slot_bytes = _read(self._slot_dir(owner.storage_number) / TOKEN_NAME)
-                    if stale_file != slot_bytes:
-                        self._rescue_displaced(owner, stale_file)
-                    if _read(self.live_token_path) == stale_file:
+
+        # Post-publish stale-file cleanup is best-effort: Keychain already holds
+        # the new login, so cleanup errors must warn and keep the file rather
+        # than rolling back selected.json.
+        cleanup_warnings: list[str] = []
+        if stale_file is not None:
+            try:
+                if _read(self.live_token_path) == stale_file:
+                    if stale_file == expected or stale_file == token:
                         self.live_token_path.unlink(missing_ok=True)
+                    else:
+                        file_email = token_email(stale_file)
+                        owner = (
+                            self._by_email(self.accounts(), file_email)
+                            if file_email is not None
+                            else None
+                        )
+                        if owner is not None:
+                            slot_bytes = _read(self._slot_dir(owner.storage_number) / TOKEN_NAME)
+                            if stale_file != slot_bytes:
+                                self._rescue_displaced(owner, stale_file)
+                            if _read(self.live_token_path) == stale_file:
+                                self.live_token_path.unlink(missing_ok=True)
+            except (AgyError, OSError):
+                msg = (
+                    "Switched macOS Keychain login, but could not archive or remove the "
+                    "stale agy token file; keeping the file intact."
+                )
+                _logger.warning(msg)
+                cleanup_warnings.append(msg)
+        return cleanup_warnings
 
     def login(
         self, alias: str | None = None, *, allow_keyring: bool = False
@@ -1638,72 +1717,25 @@ class AgyManager:
                     _logger.warning("Could not cache the agy quota reading")
             return account, email, rows
 
-    def cancel_quota(self) -> None:
-        """Terminate any in-flight ``agy -p /quota`` subprocess on shutdown."""
-        with self._quota_proc_lock:
-            proc = self._active_quota_proc
-        if proc is None or proc.poll() is not None:
-            return
-        try:
-            proc.terminate()
-        except OSError:
-            return
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-    def _run_quota_subprocess(self, agy: str, cwd: str) -> subprocess.CompletedProcess[str]:
-        cmd = [agy, "-p", "/quota"]
-        env = {**os.environ, "NO_COLOR": "1"}
-        if subprocess.run is not _REAL_SUBPROCESS_RUN:
-            return subprocess.run(
-                cmd,
-                cwd=cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=QUOTA_TIMEOUT_S,
-            )
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-        )
-        with self._quota_proc_lock:
-            self._active_quota_proc = proc
-        try:
-            stdout, stderr = proc.communicate(timeout=QUOTA_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.communicate()
-            raise
-        finally:
-            with self._quota_proc_lock:
-                if self._active_quota_proc is proc:
-                    self._active_quota_proc = None
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-
     def _usage_locked(self) -> tuple[AgyAccount | None, str, list[QuotaRow]]:
         email = self.live_email()
         if email is None:
             raise AgyError("agy is not signed in")
         account = self._by_email(self.accounts(), email)
         agy = self.agy_bin()
+        extra = {"start_new_session": True} if sys.platform != "win32" else {}
         with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
             try:
-                result = self._run_quota_subprocess(agy, cwd)
+                result = subprocess.run(
+                    [agy, "-p", "/quota"],
+                    cwd=cwd,
+                    env={**os.environ, "NO_COLOR": "1"},
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=QUOTA_TIMEOUT_S,
+                    **extra,
+                )
             except subprocess.TimeoutExpired as e:
                 raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
             except OSError as e:

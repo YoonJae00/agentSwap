@@ -1195,16 +1195,18 @@ def test_macos_keychain_add_switch_status_and_go_keyring_base64_decode(
     res = manager.switch("work")
     assert res["changed"] and res["account"].number == 1
     stored = block_real_keychain.get_password("gemini", "antigravity")
-    assert stored is not None and "\n" not in stored
-    assert token_email(stored.encode()) == "a@example.com"
+    assert stored is not None and stored.startswith("go-keyring-base64:")
+    assert '"' not in stored and "\\" not in stored and "\n" not in stored
+    assert token_email(agy_module._decode_macos_keychain_token(stored)) == "a@example.com"
     assert not manager.live_token_path.exists()
 
-    # Switching back to B writes compact single-line ASCII JSON even though slot B was pretty JSON.
+    # Switching back to B writes go-keyring-base64 without quotes/escapes even for pretty JSON.
     res_b = manager.switch("2")
     assert res_b["changed"]
     stored_b = block_real_keychain.get_password("gemini", "antigravity")
-    assert stored_b is not None and "\n" not in stored_b
-    assert token_email(stored_b.encode()) == "b@example.com"
+    assert stored_b is not None and stored_b.startswith("go-keyring-base64:")
+    assert '"' not in stored_b and "\\" not in stored_b and "\n" not in stored_b
+    assert token_email(agy_module._decode_macos_keychain_token(stored_b)) == "b@example.com"
 
 
 def test_macos_keychain_locked_refuses_locally_but_falls_back_over_ssh(
@@ -1728,27 +1730,157 @@ def test_prune_recovered_logs_warning_without_leaking_secrets(manager, temp_home
 
 
 @posix_only
-def test_cancel_quota_terminates_running_agy_subprocess(temp_home, tmp_path):
-    """Nit 3: cancelling quota terminates an in-flight agy -p /quota child instead of orphaning it."""
+def test_auto_loop_exit_lets_inflight_quota_finish_without_sigterm(temp_home, tmp_path, capsys):
+    """Items 3 & 4: cswap auto exit lets an in-flight agy -p /quota finish without SIGTERM."""
     started = tmp_path / "started"
+    finished = tmp_path / "finished"
     agy = _fake_agy(
         tmp_path,
         f"""
-        import pathlib, time
+        import pathlib, signal, time
+        finished_path = pathlib.Path({str(finished)!r})
+        def on_term(*_):
+            finished_path.write_text("killed")
+            raise SystemExit(143)
+        signal.signal(signal.SIGTERM, on_term)
         pathlib.Path({str(started)!r}).write_text("up")
-        time.sleep(30)
+        time.sleep(0.25)
+        finished_path.write_text("done")
+        print("Gemini Models\\tFive Hour Limit Remaining\\t50%\\t2099-01-01T00:00:00Z")
         """,
     )
     mgr = AgyManager(home=temp_home, agy_bin=agy, process_finder=lambda: [])
-    _sign_in(temp_home, "a@example.com", "A1")
+    _two_accounts(mgr, temp_home)
+    root = mgr.backup_dir.parent
+    set_setting(root, "agy.autoswitch.enabled", "true")
+
+    class ShortClaudeEngine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+        def run_loop(self):
+            # Exit Claude's loop while `agy -p /quota` is actively running.
+            deadline = agy_module.time.monotonic() + 5.0
+            while not started.exists() and agy_module.time.monotonic() < deadline:
+                agy_module.time.sleep(0.02)
+            assert started.exists()
+            return 0
+
+    with patch("claude_swap.autoswitch.AutoSwitchEngine", ShortClaudeEngine), \
+         patch.object(agy_module, "find_agy_binary", return_value=agy), \
+         patch.object(agy_module, "find_agy_processes", return_value=[]):
+        code, out, err = _run_cli(["auto", "--json"], capsys)
+
+    assert code == 0, err
+    assert finished.read_text() == "done"
+    assert mgr.cached_quota(mgr.resolve("2"))
+
+
+@pytest.mark.no_keychain_fake
+def test_macos_keychain_readback_mismatch_restores_previous_and_rolls_back_switch(
+    temp_home, monkeypatch
+):
+    """Item 1: fake `security` returning rc 0 with mangled stored data triggers restore & rollback."""
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    monkeypatch.setattr(agy_module, "_linux_secret_service_state", lambda: "absent")
+
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
+    raw_a = "go-keyring-base64:" + base64.b64encode(tok_a).decode("ascii")
+    raw_b = "go-keyring-base64:" + base64.b64encode(tok_b).decode("ascii")
+
+    kc_store: dict[tuple[str, str], str] = {}
+    corrupt_next_write = [False]
+    seen_stdin_lines: list[str] = []
+
+    def fake_security(cmd, *, input=None, **kwargs):
+        assert cmd[0] == "/usr/bin/security"
+        if cmd[1] == "find-generic-password":
+            acct = cmd[cmd.index("-a") + 1]
+            svc = cmd[cmd.index("-s") + 1]
+            val = kc_store.get((svc, acct))
+            if val is None:
+                return agy_module.subprocess.CompletedProcess(cmd, 44, "", "not found")
+            return agy_module.subprocess.CompletedProcess(cmd, 0, val + "\n", "")
+        if cmd[1] == "-i":
+            assert input is not None
+            seen_stdin_lines.append(input)
+            # Parse: add-generic-password -U -a "acct" -s "svc" -w "value"
+            import shlex
+            parts = shlex.split(input)
+            acct = parts[parts.index("-a") + 1]
+            svc = parts[parts.index("-s") + 1]
+            val = parts[parts.index("-w") + 1]
+            if corrupt_next_write[0]:
+                corrupt_next_write[0] = False
+                kc_store[(svc, acct)] = val + "-CORRUPTED"
+            else:
+                kc_store[(svc, acct)] = val
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "delete-generic-password":
+            acct = cmd[cmd.index("-a") + 1]
+            svc = cmd[cmd.index("-s") + 1]
+            kc_store.pop((svc, acct), None)
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected security cmd: {cmd}")
+
+    monkeypatch.setattr("claude_swap.macos_keychain.subprocess.run", fake_security)
+    mgr = AgyManager(home=temp_home, process_finder=lambda: [])
+
+    kc_store[("gemini", "antigravity")] = raw_a
+    _project(temp_home).parent.mkdir(parents=True, exist_ok=True)
+    _project(temp_home).write_text("proj-a")
     mgr.add()
 
-    with ThreadPoolExecutor(1) as pool:
-        fut = pool.submit(mgr.usage)
-        deadline = agy_module.time.monotonic() + 5.0
-        while not started.exists() and agy_module.time.monotonic() < deadline:
-            agy_module.time.sleep(0.02)
-        assert started.exists()
-        mgr.cancel_quota()
-        with pytest.raises(AgyError):
-            fut.result(timeout=5.0)
+    kc_store[("gemini", "antigravity")] = raw_b
+    _project(temp_home).write_text("proj-b")
+    mgr.add()
+
+    # Corrupt the write of A -> must detect read-back mismatch, restore raw_b, rollback project & selection.
+    corrupt_next_write[0] = True
+    with pytest.raises(AgyError, match="verification failed"):
+        mgr.switch("1")
+
+    assert kc_store[("gemini", "antigravity")] == raw_b
+    assert _project(temp_home).read_text() == "proj-b"
+    assert mgr.status()["number"] == 2
+
+    # Happy path: quote-free go-keyring-base64 value passes read-back verification cleanly.
+    res = mgr.switch("1")
+    assert res["changed"] and res["account"].number == 1
+    assert kc_store[("gemini", "antigravity")] == raw_a
+    assert all('\\"' not in line for line in seen_stdin_lines)
+
+
+def test_macos_keychain_cleanup_failure_warns_keeps_file_and_succeeds(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    """Item 2: post-publish stale-file cleanup failure warns and keeps file without rolling back switch."""
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
+    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    manager.add()
+    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    manager.add()
+
+    distinct_file = _token("b@example.com", "B-FILE", "2026-12-05T00:00:00Z", refresh="B-FILE-RT")
+    manager.live_token_path.parent.mkdir(parents=True, exist_ok=True)
+    manager.live_token_path.write_bytes(distinct_file)
+
+    with patch.object(manager, "_rescue_displaced", side_effect=OSError("disk full")):
+        res = manager.switch("1")
+
+    assert res["changed"] and res["account"].number == 1
+    assert any("stale agy token file" in w for w in res["warnings"])
+    # Live Keychain and selection both point to slot 1; stale file was kept intact!
+    stored = block_real_keychain.get_password("gemini", "antigravity")
+    assert token_email(agy_module._decode_macos_keychain_token(stored)) == "a@example.com"
+    assert manager.live_token_path.read_bytes() == distinct_file
+    assert manager.status()["number"] == 1
