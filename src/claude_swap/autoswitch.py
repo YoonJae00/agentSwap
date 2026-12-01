@@ -3032,8 +3032,8 @@ class AutoSwitchEngine:
         except Exception:
             return delay
 
-    def run_loop(self, *, after_tick: Callable[[], None] | None = None) -> int:
-        """Tick until stopped, optionally running the CLI's agy tick alongside."""
+    def run_loop(self) -> int:
+        """Tick forever (until :meth:`stop`); a failing tick never kills it."""
         # Once per loop, not per tick: a settings key nothing reads would
         # otherwise leave the loop running on a default with no trace of why.
         log_unrecognized_keys(self.switcher.backup_dir)
@@ -3051,8 +3051,6 @@ class AutoSwitchEngine:
                     ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
                 )
                 outcome = TickOutcome.ERROR
-            if after_tick is not None and not self._stop.is_set():
-                after_tick()
             delay = self._next_delay(outcome)
             if delay > self.settings.interval_seconds * 1.5:
                 until = datetime.now(timezone.utc) + timedelta(seconds=delay)

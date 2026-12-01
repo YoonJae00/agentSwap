@@ -818,12 +818,22 @@ Examples:
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_add = sub.add_parser("add", help="Save the account agy is signed in to")
     p_add.add_argument("--alias", help="Short name for the account")
+    p_add.add_argument(
+        "--allow-keyring",
+        action="store_true",
+        help="Proceed with file-only operations even when Linux Secret Service is active",
+    )
     p_login = sub.add_parser(
         "login",
         help="Sign in to another account in a scratch profile and save it "
         "(refreshes the live login when it is the same account)",
     )
     p_login.add_argument("--alias", help="Short name for the account")
+    p_login.add_argument(
+        "--allow-keyring",
+        action="store_true",
+        help="Allow updating the live file when re-logging into the active account on Linux Secret Service",
+    )
     p_switch = sub.add_parser("switch", help="Make a saved account the live agy login")
     p_switch.add_argument(
         "account", nargs="?", metavar="NUM|ALIAS|EMAIL", help="Omit to rotate to the next"
@@ -838,6 +848,11 @@ Examples:
         "--wait-idle",
         action="store_true",
         help="Refuse to switch until no agy processes are running",
+    )
+    p_switch.add_argument(
+        "--allow-keyring",
+        action="store_true",
+        help="Proceed with file-only switching even when Linux Secret Service is active",
     )
     p_switch.add_argument("--json", action="store_true", help="Output JSON")
     p_remove = sub.add_parser("remove", aliases=["rm"], help="Forget a saved account")
@@ -860,6 +875,11 @@ Examples:
     enabled.add_argument("--disable", dest="disabled", action="store_true", default=None)
     enabled.add_argument("--enable", dest="disabled", action="store_false")
     p_usage = sub.add_parser("usage", help="Show the live account's Gemini quota (agy -p /quota)")
+    p_usage.add_argument(
+        "--allow-keyring",
+        action="store_true",
+        help="Proceed even when Linux Secret Service is active",
+    )
     p_usage.add_argument("--json", action="store_true", help="Output JSON with every row")
 
     args = parser.parse_args(argv)
@@ -893,6 +913,8 @@ Examples:
             for row in rows:
                 alias = f" [{row['alias']}]" if row.get("alias") else ""
                 mark = accent(" (active)") if row["active"] else ""
+                if row.get("reconcilePending") and not row["active"]:
+                    mark += muted(" (selected; reconcile pending)")
                 print(f"  {row['number']}: {row['email']}{muted(alias)}{mark}")
         elif action == "status":
             state = manager.status()
@@ -906,13 +928,22 @@ Examples:
                 print(f"agy: Account {state['number']} ({state['email']}){alias}")
             else:
                 print(f"agy: {state['email']} {muted('(not saved; run `cswap agy add`)')}")
+            if state.get("reconcilePending"):
+                print(
+                    muted(
+                        f"Selected Account {state['selectedNumber']} is pending reconcile "
+                        "(another agy command is running)"
+                    )
+                )
+            if state.get("keyringWarning"):
+                warning(state["keyringWarning"])
             running = state["runningProcesses"]
             if running is None:
                 print(muted("Could not check for running agy processes"))
             elif running:
                 print(muted(f"{running} agy process(es) running"))
         elif action == "add":
-            account, created = manager.add(args.alias)
+            account, created = manager.add(args.alias, allow_keyring=args.allow_keyring)
             verb = "Added" if created else "Updated"
             print(f"{accent(verb)} agy {account.label()}")
         elif action == "login":
@@ -923,12 +954,17 @@ Examples:
                     "to the active account."
                 )
             )
-            account, created = manager.login(args.alias)
+            account, created = manager.login(args.alias, allow_keyring=args.allow_keyring)
             verb = "Added" if created else "Refreshed"
             print(f"{accent(verb)} agy {account.label()}")
             print(dimmed(f"Run `cswap agy switch {account.number}` to use it."))
         elif action == "switch":
-            result = manager.switch(args.account, force=args.force, wait_idle=args.wait_idle)
+            result = manager.switch(
+                args.account,
+                force=args.force,
+                wait_idle=args.wait_idle,
+                allow_keyring=args.allow_keyring,
+            )
             account = result["account"]
             for message in result["warnings"]:
                 warning(message, file=sys.stderr if want_json else None)
@@ -986,7 +1022,7 @@ Examples:
             enabled_label = "disabled" if account.disabled else "enabled"
             print(f"agy slot {account.number}: threshold {threshold}, priority {account.priority}, {enabled_label}")
         elif action == "usage":
-            account, email, rows = manager.usage()
+            account, email, rows = manager.usage(allow_keyring=args.allow_keyring)
             if want_json:
                 print(
                     json.dumps(
@@ -1034,7 +1070,9 @@ def _auto_command(argv: list[str]) -> None:
     (no viable target / all accounts exhausted).
     """
     import signal
+    import threading
     import time as _time
+    from pathlib import Path
 
     parser = argparse.ArgumentParser(
         prog="cswap auto",
@@ -1175,7 +1213,13 @@ Defaults live in settings.json in the backup root; flags override them.
                 sys.exit(1)
 
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
-        emit = jsonl_emit if args.json else human_emit
+        emit_lock = threading.Lock()
+        raw_emit = jsonl_emit if args.json else human_emit
+
+        def emit(event: AutoSwitchEvent) -> None:
+            with emit_lock:
+                raw_emit(event)
+
         engine = AutoSwitchEngine(
             switcher,
             settings,
@@ -1183,34 +1227,46 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
         agy_settings = load_agy_autoswitch_settings(switcher.backup_dir)
-        if agy_settings.enabled:
-            from claude_swap.agy import AgyManager
-            from claude_swap.agy_autoswitch import AgyAutoSwitch
-
-            agy_engine = AgyAutoSwitch(
-                AgyManager(backup_dir=switcher.backup_dir / "agy"),
-                agy_settings, dry_run=args.dry_run,
-            )
-
-            def agy_tick() -> TickOutcome:
-                event = agy_engine.tick()
-                if event is None:
-                    return TickOutcome.NO_ACTION
-                emit(event)
-                return event.outcome
 
         if args.once:
             outcome = engine.tick()
             if agy_settings.enabled:
-                agy_outcome = agy_tick()
+                from claude_swap.agy import AgyManager
+                from claude_swap.agy_autoswitch import AgyAutoSwitch
+
+                agy_engine = AgyAutoSwitch(
+                    AgyManager(backup_dir=switcher.backup_dir / "agy", home=Path.home()),
+                    agy_settings,
+                    dry_run=args.dry_run,
+                )
+                event = agy_engine.tick()
+                agy_outcome = TickOutcome.NO_ACTION
+                if event is not None:
+                    emit(event)
+                    agy_outcome = event.outcome
                 for result in (TickOutcome.ERROR, TickOutcome.SWITCHED, TickOutcome.BLOCKED):
                     if result in (outcome, agy_outcome):
                         outcome = result
                         break
             sys.exit(outcome.value)
 
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        from claude_swap.agy import AgyManager
+        from claude_swap.agy_autoswitch import AgyAutoSwitch
+
+        agy_stop = threading.Event()
+        agy_engine = AgyAutoSwitch(
+            AgyManager(backup_dir=switcher.backup_dir / "agy", home=Path.home()),
+            agy_settings,
+            dry_run=args.dry_run,
+            backup_root=switcher.backup_dir,
+        )
+
+        # Loop mode: SIGTERM (systemd stop) exits both loops cleanly.
+        def _handle_sigterm(*_) -> None:
+            agy_stop.set()
+            engine.stop()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -1224,7 +1280,19 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        sys.exit(engine.run_loop(after_tick=agy_tick) if agy_settings.enabled else engine.run_loop())
+        agy_thread = threading.Thread(
+            target=agy_engine.run_loop,
+            args=(agy_stop, emit),
+            name="cswap-agy-auto",
+            daemon=True,
+        )
+        agy_thread.start()
+        try:
+            exit_code = engine.run_loop()
+        finally:
+            agy_stop.set()
+            agy_thread.join(timeout=5.0)
+        sys.exit(exit_code)
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))

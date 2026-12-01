@@ -536,6 +536,8 @@ def block_real_keychain(request, monkeypatch):
     monkeypatch.setattr(_macos_keychain, "item_exists", store.item_exists)
     monkeypatch.setattr(_macos_keychain, "set_password", store.set_password)
     monkeypatch.setattr(_macos_keychain, "delete_password", store.delete_password)
+    # Never probe the host D-Bus session bus for Linux Secret Service in tests.
+    monkeypatch.setattr("claude_swap.agy._linux_secret_service_active", lambda: False)
     yield store
 
 

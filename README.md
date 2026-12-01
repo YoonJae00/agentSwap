@@ -256,7 +256,8 @@ cswap agy move <num|alias> <slot>  # 예: cswap agy move main 2 (차 있으면 �
 cswap agy remove <num> [-y]
 ```
 
-- 자동 전환은 기본으로 꺼져 있습니다. `cswap config set agy.autoswitch.enabled true`를 실행한 뒤 `cswap auto`를 시작하세요. 같은 우선순위·캐시 상태에서는 슬롯 번호 순으로 순환합니다. [임계치, 대기 상태, 슬롯 이동 규칙](docs/auto-switch.md#agy-자동-전환)
+- 자동 전환은 기본으로 꺼져 있습니다. `cswap config set agy.autoswitch.enabled true`를 실행한 뒤 `cswap auto`를 시작하세요(실행 중 설정 변경도 자동 반영됩니다). 같은 우선순위·캐시 상태에서는 슬롯 번호 순으로 순환합니다. [임계치, 대기 상태, 슬롯 이동, 키링 규칙](docs/auto-switch.md#agy-자동-전환)
+- macOS에서는 `agy`가 쓰는 Keychain 항목(`gemini` / `antigravity`)을 함께 읽고 교체하며, `cswap agy login`은 임시 프로필에서 파일 저장을 강제해 Keychain을 건드리지 않습니다. Linux Secret Service가 실행 중인 호스트에서는 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`을 설정하거나 `--allow-keyring`으로 명시해야 합니다.
 - agy 실행 중에도 전환할 수 있습니다. 새 세션은 선택된 로그인을 읽을 수 있습니다. 기존 세션에 확실히 적용하려면 해당 세션을 다시 시작하세요. 정지 상태에서만 전환하려면 `--wait-idle`을 사용합니다.
 - 전환 직전 현재 로그인 파일을 그 계정의 보관본에 다시 저장하므로, agy가 갱신한 토큰을 잃지 않습니다. 저장되지 않은 계정의 로그인은 덮어쓰지 않습니다.
 - `agy logout`은 쓰지 마세요. 저장해 둔 토큰이 무효가 될 수 있습니다. 새 계정은 `cswap agy login`으로 추가합니다.

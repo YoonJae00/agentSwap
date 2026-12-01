@@ -28,13 +28,19 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake agy is a POSIX script")
 
 
-def _token(email: str, secret: str, expiry: str = "2026-12-01T00:00:00Z") -> bytes:
+def _token(
+    email: str,
+    secret: str,
+    expiry: str = "2026-12-01T00:00:00Z",
+    *,
+    refresh: str | None = None,
+) -> bytes:
     return json.dumps(
         {
             "token": {
                 "access_token": f"access-{secret}",
                 "token_type": "Bearer",
-                "refresh_token": f"refresh-{secret}",
+                "refresh_token": f"refresh-{secret if refresh is None else refresh}",
                 "expiry": expiry,
                 "expires_in": 3599,
             },
@@ -1033,7 +1039,7 @@ def test_reconcile_rescues_newer_displaced_token_and_restores_selection(manager,
     _two_accounts(manager, temp_home)
     manager.switch("work")
     winner = _live(temp_home)
-    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
     manager.live_token_path.write_bytes(rotated)
     assert _run_cli(["agy", "move", "work", "5"], capsys)[0] == 0
     assert _live(temp_home) == rotated
@@ -1061,7 +1067,7 @@ def test_reconcile_archives_unordered_token_and_keeps_newer_backup(manager, temp
 def test_reconcile_will_not_publish_if_rescue_fails(manager, temp_home):
     _two_accounts(manager, temp_home)
     manager.switch("1")
-    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+    rotated = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
     manager.live_token_path.write_bytes(rotated)
     with patch.object(manager, "_rescue_displaced", side_effect=OSError("cannot write backup")):
         with pytest.raises(OSError):
@@ -1081,7 +1087,7 @@ def test_auto_switches_while_running_and_reconciles_before_next_quota(manager, t
         event = engine.tick()
         assert event.status == "switched" and event.warnings
         selected = _live(temp_home)
-        successor = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
+        successor = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
         manager.live_token_path.write_bytes(successor)
         clock[0] += 1
         assert engine.tick() is None
@@ -1105,8 +1111,8 @@ def test_reconcile_leaves_unmanaged_login_available_to_add(manager, temp_home):
 def test_reconcile_retries_when_another_token_arrives_during_publication(manager, temp_home):
     _two_accounts(manager, temp_home)
     manager.switch("1")
-    first = _token("b@example.com", "B2", "2026-12-05T00:00:00Z")
-    second = _token("b@example.com", "B3", "2026-12-06T00:00:00Z")
+    first = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
+    second = _token("b@example.com", "B3", "2026-12-06T00:00:00Z", refresh="B1")
     manager.live_token_path.write_bytes(first)
     writer = agy_module.atomic_write_bytes
 
@@ -1134,7 +1140,7 @@ def test_reconcile_retries_when_another_token_arrives_during_publication(manager
 def test_quota_saves_selected_rotation_before_an_old_account_reappears(manager, temp_home):
     _two_accounts(manager, temp_home)
     selected = manager.switch("1")["account"]
-    successor = _token("a@example.com", "A2", "2026-12-06T00:00:00Z")
+    successor = _token("a@example.com", "A2", "2026-12-06T00:00:00Z", refresh="A1")
 
     def quota():
         manager.live_token_path.write_bytes(successor)
@@ -1155,3 +1161,369 @@ def test_switch_recovers_selection_after_interrupted_publication(manager, temp_h
     assert token_email(_live(temp_home)) == "b@example.com"
     assert manager.status()["number"] == 1
     assert _live(temp_home) == _token("a@example.com", "A1")
+
+
+# -- macOS / keyring / review-fix coverage ----------------------------------
+
+
+def test_macos_keychain_add_switch_status_and_go_keyring_base64_decode(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    b64_a = "go-keyring-base64:" + base64.b64encode(tok_a).decode("ascii")
+    block_real_keychain.set_password("gemini", "antigravity", b64_a)
+    assert not manager.live_token_path.exists()
+
+    state = manager.status()
+    assert state["loggedIn"] and state["email"] == "a@example.com"
+    assert state["storageBackend"] == "keychain" and not state["loginFilePresent"]
+
+    acc_a, created = manager.add(alias="work")
+    assert created and acc_a.number == 1
+
+    # Seed Account B as hex-encoded (simulating security -w hex output for multiline JSON).
+    tok_b_pretty = json.dumps(json.loads(_token("b@example.com", "B1")), indent=2).encode()
+    block_real_keychain.set_password("gemini", "antigravity", tok_b_pretty.hex())
+    # Leave a stale same-account file on disk to verify Keychain switch cleans it up.
+    manager.live_token_path.parent.mkdir(parents=True, exist_ok=True)
+    manager.live_token_path.write_bytes(tok_b_pretty)
+    acc_b, created = manager.add()
+    assert created and acc_b.number == 2
+
+    res = manager.switch("work")
+    assert res["changed"] and res["account"].number == 1
+    stored = block_real_keychain.get_password("gemini", "antigravity")
+    assert stored is not None and "\n" not in stored
+    assert token_email(stored.encode()) == "a@example.com"
+    assert not manager.live_token_path.exists()
+
+    # Switching back to B writes compact single-line ASCII JSON even though slot B was pretty JSON.
+    res_b = manager.switch("2")
+    assert res_b["changed"]
+    stored_b = block_real_keychain.get_password("gemini", "antigravity")
+    assert stored_b is not None and "\n" not in stored_b
+    assert token_email(stored_b.encode()) == "b@example.com"
+
+
+def test_macos_keychain_locked_refuses_locally_but_falls_back_over_ssh(
+    manager, temp_home, monkeypatch
+):
+    from claude_swap.macos_keychain import KeychainError
+
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    for var in ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        agy_module.macos_keychain,
+        "get_password",
+        lambda *a, **k: (_ for _ in ()).throw(KeychainError("locked")),
+    )
+    _sign_in(temp_home, "a@example.com", "A1")
+    with pytest.raises(AgyError, match="macOS Keychain"):
+        manager.status()
+    with pytest.raises(AgyError, match="macOS Keychain"):
+        manager.add()
+
+    # Over SSH with locked Keychain, fall back to file (mirroring agy's sshDetector).
+    monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 1234 5.6.7.8 22")
+    state = manager.status()
+    assert state["loggedIn"] and state["storageBackend"] == "file"
+    assert manager.add()[1]
+
+
+def test_macos_keychain_publish_failure_rolls_back_project_and_preserves_foreign_file(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    from claude_swap.macos_keychain import KeychainError
+
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    tok_a = _token("a@example.com", "A1")
+    tok_b = _token("b@example.com", "B1")
+    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    _project(temp_home).parent.mkdir(parents=True, exist_ok=True)
+    _project(temp_home).write_text("proj-a")
+    manager.add()
+    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    _project(temp_home).write_text("proj-b")
+    manager.add()
+
+    # Keychain write error rolls back project cache and selection.
+    with patch.object(
+        agy_module.macos_keychain, "set_password", side_effect=KeychainError("denied")
+    ):
+        with pytest.raises(AgyError, match="macOS Keychain"):
+            manager.switch("1")
+    assert _project(temp_home).read_text() == "proj-b"
+    assert manager.status()["number"] == 2
+
+    # A stray file belonging to an unrelated third account is never deleted on Keychain switch.
+    foreign = _token("c@example.com", "C1")
+    manager.live_token_path.parent.mkdir(parents=True, exist_ok=True)
+    manager.live_token_path.write_bytes(foreign)
+    assert manager.switch("1")["changed"]
+    assert manager.live_token_path.read_bytes() == foreign
+
+
+def test_macos_force_file_env_bypasses_keychain(manager, temp_home, monkeypatch, block_real_keychain):
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+    block_real_keychain.set_password("gemini", "antigravity", _token("kc@example.com", "KC").decode())
+    _sign_in(temp_home, "file@example.com", "FILE")
+    state = manager.status()
+    assert state["storageBackend"] == "file" and state["email"] == "file@example.com"
+
+
+def test_macos_process_detection_and_homebrew_binary_fallback(tmp_path, monkeypatch):
+    fake_ps = agy_module.subprocess.CompletedProcess(
+        ["ps"],
+        0,
+        stdout=(
+            "  101 /Users/First Last/.local/bin/agy\n"
+            "  202 /opt/homebrew/bin/agy\n"
+            "  303 /usr/bin/python3\n"
+        ),
+        stderr="",
+    )
+    with patch.object(agy_module.sys, "platform", "darwin"), \
+         patch.object(agy_module.spawn, "run", return_value=fake_ps):
+        assert agy_module.find_agy_processes() == [101, 202]
+
+    brew_bin = Path("/opt/homebrew/bin/agy")
+    real_is_file = Path.is_file
+    with patch.object(agy_module.sys, "platform", "darwin"), \
+         patch.object(agy_module.shutil, "which", return_value=None), \
+         patch.object(Path, "is_file", lambda self: self == brew_bin or real_is_file(self)):
+        assert agy_module.find_agy_binary() == str(brew_bin)
+
+
+def test_linux_secret_service_blocks_writes_unless_force_file_or_allow_keyring(
+    temp_home, capsys
+):
+    manager = AgyManager(
+        home=temp_home,
+        process_finder=lambda: [],
+        secret_service_checker=lambda: True,
+    )
+    _sign_in(temp_home, "a@example.com", "A1")
+    state = manager.status()
+    assert state["loggedIn"] and "keyringWarning" in state
+
+    with pytest.raises(AgyError, match="AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"):
+        manager.add()
+    assert manager.add(allow_keyring=True)[1]
+
+    _sign_in(temp_home, "b@example.com", "B1")
+    assert manager.add(allow_keyring=True)[1]
+
+    with pytest.raises(AgyError, match="--allow-keyring"):
+        manager.switch("1")
+    with pytest.raises(AgyError, match="AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"):
+        manager.usage()
+    with pytest.raises(AgyError, match="AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"):
+        manager.auto_snapshot(now=1000.0, interval=300.0, dry_run=False)
+
+    res = manager.switch("1", allow_keyring=True)
+    assert res["changed"] and any("Secret Service" in w for w in res["warnings"])
+
+
+def test_login_isolates_dbus_and_forces_file_storage_on_linux_and_macos(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    seen_env = {}
+
+    def fake_run(cmd, *, cwd, env, check):
+        seen_env.clear()
+        seen_env.update(env)
+        _sign_in(cwd, "new@example.com", "NEW")
+
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setattr(agy_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+
+    # Linux: drops DBUS_SESSION_BUS_ADDRESS and forces file token storage.
+    acc, created = manager.login()
+    assert created and acc.email == "new@example.com"
+    assert "DBUS_SESSION_BUS_ADDRESS" not in seen_env
+    assert seen_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+
+    # macOS: does not touch live Keychain when signing in to a new account.
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    live_kc = _token("live@example.com", "LIVE").decode()
+    block_real_keychain.set_password("gemini", "antigravity", live_kc)
+    acc2, created2 = manager.login()
+    assert not created2 and acc2.email == "new@example.com"
+    assert seen_env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert block_real_keychain.get_password("gemini", "antigravity") == live_kc
+
+    # macOS error hint when agy exits without writing to scratch file.
+    monkeypatch.setattr(agy_module.subprocess, "run", lambda *a, **k: None)
+    with pytest.raises(AgyError, match="cswap agy add"):
+        manager.login()
+
+
+def test_normal_refresh_does_not_bloat_recovered_and_archive_caps_at_five(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    slot_a = manager.backup_dir / "slots" / "1"
+    recovered = slot_a / "recovered"
+
+    # 10 consecutive hourly refreshes with same refresh_token and strictly later expiry: 0 archives.
+    for hour in range(2, 12):
+        refreshed = _token("a@example.com", f"A{hour}", f"2026-12-01T{hour:02d}:00:00Z", refresh="A1")
+        manager.live_token_path.write_bytes(refreshed)
+        manager.reconcile()
+    assert not recovered.exists()
+    assert b"access-A11" in (slot_a / agy_module.TOKEN_NAME).read_bytes()
+
+    # A strictly older copy with the SAME refresh token is not archived either.
+    stale_same_rt = _token("a@example.com", "A3", "2026-12-01T03:00:00Z", refresh="A1")
+    manager.live_token_path.write_bytes(stale_same_rt)
+    manager.reconcile()
+    assert not recovered.exists()
+
+    # 8 uncertain generations (equal expiry, different access tokens) cap recovered/ at 5 files.
+    for idx in range(8):
+        same_exp = _token("a@example.com", f"EQ{idx}", "2026-12-01T11:00:00Z", refresh="A1")
+        manager.live_token_path.write_bytes(same_exp)
+        manager.reconcile()
+    assert len(list(recovered.glob("*.json"))) == agy_module._MAX_RECOVERED_PER_SLOT
+
+
+def test_refresh_token_change_logs_warning_without_leaking_secrets(manager, temp_home, caplog):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    rotated_rt = _token("a@example.com", "NEWSECRET", "2026-12-05T00:00:00Z", refresh="ROTATED-RT")
+    manager.live_token_path.write_bytes(rotated_rt)
+    with caplog.at_level("WARNING", logger="claude-swap"):
+        manager.reconcile()
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("refresh token differs" in msg for msg in warnings)
+    combined = "\n".join(warnings)
+    assert "NEWSECRET" not in combined and "ROTATED-RT" not in combined and "a@example.com" not in combined
+
+
+def test_readonly_list_and_status_skip_reconcile_when_live_lock_busy(manager, temp_home, capsys):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    # Simulate an old process for B overwriting the live file while another command holds the live lock.
+    drifted = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
+    manager.live_token_path.write_bytes(drifted)
+
+    with manager._live_locked():
+        # Read-only status and list must NOT fail while live lock is busy; they report the drift.
+        code, out, err = _run_cli(["agy", "status", "--json"], capsys)
+        assert code == 0, err
+        st = json.loads(out)
+        assert st["number"] == 2 and st["reconcilePending"] is True and st["selectedNumber"] == 1
+
+        code, out, err = _run_cli(["agy", "status"], capsys)
+        assert code == 0 and "pending reconcile" in out
+
+        code, out, err = _run_cli(["agy", "list", "--json"], capsys)
+        assert code == 0, err
+        rows = json.loads(out)["accounts"]
+        assert rows[0]["selected"] is True and rows[0]["reconcilePending"] is True
+        assert rows[1]["active"] is True
+
+        code, out, err = _run_cli(["agy", "list"], capsys)
+        assert code == 0 and "reconcile pending" in out
+
+    # Once the live lock is free, status reconciles normally.
+    st_after = manager.status()
+    assert st_after["number"] == 1 and st_after["reconcilePending"] is False
+
+
+def test_reconcile_adopts_direct_login_with_new_refresh_token_without_losing_old(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    old_b = (manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME).read_bytes()
+    direct_b = _token("b@example.com", "B-direct", "2026-12-05T00:00:00Z", refresh="B-NEW-GRANT")
+    manager.live_token_path.write_bytes(direct_b)
+
+    # Reconcile adopts B instead of reverting to A, and preserves old B in recovered/.
+    st = manager.status()
+    assert st["number"] == 2 and st["email"] == "b@example.com"
+    assert _live(temp_home) == direct_b
+    assert (manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME).read_bytes() == direct_b
+    recovered = manager.backup_dir / "slots" / "2" / "recovered"
+    assert any(p.read_bytes() == old_b for p in recovered.glob("*.json"))
+
+
+def test_agy_autoswitch_reloads_settings_dynamically(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    root = manager.backup_dir.parent
+    active = manager.resolve("2")
+    exhausted = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 0, None)]
+    with manager._locked():
+        manager._record_quota(active, exhausted)
+
+    engine = AgyAutoSwitch(
+        manager,
+        AgyAutoSwitchSettings(enabled=False),
+        clock=lambda: 1000.0,
+        backup_root=root,
+    )
+    with patch.object(manager, "_usage_locked", return_value=(active, active.email, exhausted)) as quota:
+        assert engine.tick() is None
+        quota.assert_not_called()
+
+        # Enable agy.autoswitch dynamically without recreating the engine.
+        set_setting(root, "agy.autoswitch.enabled", "true")
+        settings_file = root / "settings.json"
+        st = settings_file.stat()
+        os.utime(settings_file, (st.st_atime + 2, st.st_mtime + 2))
+        event = engine.tick()
+        assert event is not None and event.status == "switched" and event.target == 1
+
+        # Disable again dynamically.
+        set_setting(root, "agy.autoswitch.enabled", "false")
+        st2 = settings_file.stat()
+        os.utime(settings_file, (st2.st_atime + 4, st2.st_mtime + 4))
+        assert engine.tick() is None
+
+
+def test_auto_loop_runs_agy_independently_of_claude_sleep_and_stops_cleanly(
+    manager, temp_home, capsys
+):
+    _two_accounts(manager, temp_home)
+    root = manager.backup_dir.parent
+    active = manager.resolve("2")
+    exhausted = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 0, None)]
+    set_setting(root, "agy.autoswitch.enabled", "true")
+    with manager._locked():
+        manager._record_quota(active, exhausted)
+
+    agy_switched = Event()
+
+    class BlockingClaudeEngine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            agy_switched.set()
+
+        def run_loop(self):
+            # Simulate Claude sleeping 600s; wait until agy thread completes its switch!
+            assert agy_switched.wait(5.0), "agy loop did not run while Claude slept"
+            return 0
+
+    real_switch = AgyManager.switch
+
+    def tracking_switch(self, *args, **kwargs):
+        result = real_switch(self, *args, **kwargs)
+        agy_switched.set()
+        return result
+
+    with patch("claude_swap.autoswitch.AutoSwitchEngine", BlockingClaudeEngine), \
+         patch.object(AgyManager, "_usage_locked", return_value=(active, active.email, exhausted)), \
+         patch.object(AgyManager, "switch", tracking_switch), \
+         patch.object(agy_module, "find_agy_processes", return_value=[]):
+        code, out, err = _run_cli(["auto", "--json"], capsys)
+    assert code == 0, err
+    events = [json.loads(line) for line in out.splitlines() if line.strip()]
+    assert any(e.get("event") == "agy-auto" and e.get("status") == "switched" for e in events)
+    assert manager.status()["number"] == 1

@@ -77,7 +77,7 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 ## agy 자동 전환
 
-`cswap config set agy.autoswitch.enabled true`로 켠 뒤 `cswap auto`를 시작합니다. 실행 시 설정을 읽으며, 기본값은 꺼짐입니다. Claude Code의 `autoswitch.*` 설정과 `cswap auto`의 임계치 플래그는 Claude Code 쪽에 적용됩니다.
+`cswap config set agy.autoswitch.enabled true`로 켠 뒤 `cswap auto`를 시작합니다. 기본값은 꺼짐이며, 루프 실행 중에도 `settings.json` / `settings.local.json` 변경을 감지해 `agy.autoswitch.*` 설정을 다시 읽습니다. agy 틱은 Claude Code 루프와 별도 스레드에서 동작해 서로의 대기·조회 시간을 지연시키지 않습니다. Claude Code의 `autoswitch.*` 설정과 `cswap auto`의 임계치 플래그는 Claude Code 쪽에 적용됩니다.
 
 - Gemini 5시간 또는 주간 사용량이 임계치에 도달하면 전환을 시도합니다. `cswap config set agy.autoswitch.threshold 85`로 공통 임계치(기본 90%)를, `cswap config set agy.autoswitch.weeklyThreshold 95`로 주간 임계치를 설정합니다.
 - `cswap agy policy main --threshold 85 --priority 10`은 계정별 임계치와 우선순위를 설정합니다. 별도 주간 임계치가 있으면 계정별 임계치는 5시간 창에 적용됩니다. `--threshold default`로 계정별 임계치를 해제합니다. `--disable`은 자동 전환 및 대상 없는 `agy switch`의 후보에서 제외하고, `--enable`은 후보로 복귀시킵니다.
@@ -88,8 +88,12 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 `cswap agy move <num|alias> <slot>`은 빈 슬롯으로 이동하거나 두 계정의 번호를 맞바꿉니다. 별칭, 정책, 저장 토큰, 사용량, 활성 표시가 계정을 따라가며 agy가 실행 중에도 사용할 수 있습니다. 번호를 이동한 보관본에는 이후에도 이동을 지원하는 버전의 `cswap agy`를 사용하세요.
 
-### agy 라이브 로그인 재동기화
+### agy 라이브 로그인 재동기화 및 키링
 
-`cswap agy switch`는 선택 슬롯의 고유 ID를 기록합니다. 이후 agy 명령이나 자동 전환 틱에서 다른 저장 계정의 토큰이 발견되면 원래 슬롯에 먼저 보존하고 선택 계정을 다시 적용합니다. 두 토큰의 만료 시각을 비교할 수 있고 라이브 토큰의 시각이 더 늦으면 원래 슬롯을 갱신합니다. 다른 세대의 토큰은 슬롯 저장 디렉터리의 비공개 `recovered/`에 보존합니다. 슬롯 번호 이동은 인덱스만 수정합니다.
+`cswap agy switch`는 선택 슬롯의 고유 ID를 `selected.json`에 먼저 기록한 뒤 라이브 로그인을 게시합니다. 게시 도중 Ctrl-C로 중단되더라도 이미 교체가 끝났을 수 있으므로 `selected.json`은 의도적으로 유지되며, 다음 agy 명령이나 자동 틱이 전환을 마무리합니다.
 
-저장되지 않았거나 불완전한 라이브 로그인은 그대로 둡니다. 다른 저장 계정으로 의도적으로 이동할 때는 `cswap agy switch`를 사용하세요. 외부 agy는 cswap 잠금을 공유하지 않으므로, 저장 직전에도 파일을 검사하며 이전 프로세스가 나중에 되쓴 토큰은 다음 점검 때 복구합니다. 파일 검사와 원자적 교체 사이에 외부 쓰기가 정확히 겹치거나 점검 전에 외부 쓰기가 여러 번 일어나면 관찰하지 못한 토큰까지 복구할 수는 없습니다. 수동 전환에 `--wait-idle`을 사용하면 프로세스 정지 상태를 확인합니다.
+- 이후 agy 명령이나 자동 전환 틱에서 다른 저장 계정의 토큰이 발견되면 원래 슬롯에 먼저 보존하고 선택 계정을 다시 적용합니다. 다만 라이브 토큰의 `refresh_token`이 그 슬롯의 저장본과 다르고 만료가 저장본보다 엄격히 앞서지 않으면 `agy`로 직접 다시 로그인한 것으로 보고, 기존 보관본을 `recovered/`에 보존한 뒤 슬롯을 갱신하고 선택을 그 계정으로 옮깁니다.
+- 같은 이메일에서 만료 시각이 더 늦은 정상 갱신은 직전 세대를 `recovered/`에 쌓지 않고 슬롯만 갱신합니다. 순서가 불분명하거나 `refresh_token`이 다른 세대만 비공개 `recovered/`에 최근 5개까지 유지합니다. 저장본과 `refresh_token`이 다르면 토큰·이메일 없이 경고 로그를 남깁니다.
+- `cswap agy list`와 `cswap agy status` 같은 읽기 전용 조회 명령은 다른 명령(예: 최대 60초 걸리는 `agy -p /quota`)이 라이브 잠금을 잡고 있을 때 실패하지 않고 재동기화를 건너뛰며, 선택 계정과 실제 라이브 계정의 엇갈림만 보고합니다.
+- 저장되지 않았거나 불완전한 라이브 로그인은 그대로 둡니다. Google OAuth 데스크톱/CLI의 `refresh_token`은 보통 갱신 시 회전하지 않는다는 전제하에 동작하며, 만약 회전하는 경우 전환 후 새 계정이 갱신한 세대(B2)를 다음 점검 전 이전 프로세스(A2)가 덮어쓰거나 교체 직전 경합이 발생하면 관찰하지 못한 세대를 복구할 수 없습니다.
+- **macOS Keychain / Linux Secret Service**: `agy 1.5.21`은 키링(`service="gemini"`, `account="antigravity"`)을 파일(`~/.gemini/antigravity-cli/antigravity-oauth-token`)보다 우선합니다. macOS에서는 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`이 아니면 `cswap agy`가 `/usr/bin/security`로 Keychain 항목을 직접 읽고 교체하며, `cswap agy login`은 임시 `$HOME`에 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`을 설정하고 `DBUS_SESSION_BUS_ADDRESS`를 제거해 실제 키링을 건드리지 않습니다. Linux에서 `org.freedesktop.secrets`가 활성화된 경우 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 없이는 쓰기를 거부합니다(`--allow-keyring`으로 명시적 우회 가능).

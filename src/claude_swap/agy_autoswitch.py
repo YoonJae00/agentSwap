@@ -8,10 +8,12 @@ and target identities and the agy process state under the normal locks.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import ClassVar
 
 from claude_swap.agy import (
@@ -19,7 +21,11 @@ from claude_swap.agy import (
     QuotaRow, rotation_order,
 )
 from claude_swap.autoswitch import AutoSwitchEvent, TickOutcome
-from claude_swap.settings import AgyAutoSwitchSettings
+from claude_swap.settings import (
+    AgyAutoSwitchSettings,
+    load_agy_autoswitch_settings,
+    settings_stamp,
+)
 
 
 @dataclass(frozen=True)
@@ -59,14 +65,31 @@ class AgyAutoSwitch:
     def __init__(
         self, manager: AgyManager, settings: AgyAutoSwitchSettings, *,
         dry_run: bool = False, clock: Callable[[], float] = time.time,
+        backup_root: Path | None = None,
     ):
         self.manager = manager
         self.settings = settings
         self.dry_run = dry_run
         self.clock = clock
+        self._backup_root = backup_root
+        self._settings_stamp = (
+            settings_stamp(backup_root) if backup_root is not None else None
+        )
         self._last_event: AgyAutoEvent | None = None
 
+    def _maybe_reload_settings(self) -> None:
+        if self._backup_root is None:
+            return
+        stamp = settings_stamp(self._backup_root)
+        if stamp == self._settings_stamp:
+            return
+        self._settings_stamp = stamp
+        self.settings = load_agy_autoswitch_settings(self._backup_root)
+        if not self.settings.enabled:
+            self._last_event = None
+
     def tick(self) -> AgyAutoEvent | None:
+        self._maybe_reload_settings()
         if not self.settings.enabled:
             return None
         try:
@@ -83,6 +106,22 @@ class AgyAutoSwitch:
         )
         self._last_event = event
         return None if repeated else event
+
+    def run_loop(
+        self,
+        stop_event: threading.Event,
+        emit: Callable[[AutoSwitchEvent], None],
+        *,
+        poll_interval: float = 15.0,
+    ) -> None:
+        """Tick independently of Claude's loop until ``stop_event`` is set."""
+        cadence = max(poll_interval, 0.05)
+        while not stop_event.is_set():
+            event = self.tick()
+            if event is not None and not stop_event.is_set():
+                emit(event)
+            delay = min(cadence, self.settings.interval_seconds) if self.settings.enabled else cadence
+            stop_event.wait(delay)
 
     def _threshold(self, account: AgyAccount, row: QuotaRow) -> float:
         if row.limit == "Weekly Limit Remaining" and self.settings.weekly_threshold is not None:

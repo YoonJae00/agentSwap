@@ -127,7 +127,7 @@ Read next: the module docstring of `signin.py`, and the docstring of `login_acco
 
 `AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
 
-When agy auto-switch is enabled, the CLI also ticks `AgyAutoSwitch`. `AgyManager` reserves the live quota attempt before running agy with the live profile lock held, and stores the result under the account's storage directory. The agy engine decides from those readings and passes the expected account identities to the regular switch path.
+In `cswap auto` loop mode, `AgyAutoSwitch` runs in its own thread beside `AutoSwitchEngine`, reloading `agy.autoswitch.*` settings when `settings.json` changes so neither provider blocks the other. `AgyManager` reserves the live quota attempt before running agy with the live profile lock held, and stores the result under the account's storage directory. The agy engine decides from those readings and passes the expected account identities to the regular switch path.
 
 Read next: the module docstring of `autoswitch.py`. The rules as users see them are in [auto-switch.md](auto-switch.md).
 
