@@ -94,7 +94,7 @@ A failure rolls the earlier steps back. Everything under the locks is local I/O;
 
 Read next: the module docstring of `claude_locks.py`, and the docstring of `_classify_outgoing_credential`.
 
-agy uses a separate store lock. Its sign-in lock protects the scratch profile while agy runs, and it takes the store lock for local I/O only. Purge takes both locks in that order. Both lock files sit beside the backup root so purge keeps their identity across runs.
+agy uses separate sign-in, live profile, and store locks, in that order when nested. The sign-in lock protects scratch profile lifetime. The live profile lock keeps quota collection and credential writes from overlapping across backup roots. The store lock covers local I/O only. Purge takes the sign-in and store locks, which sit beside the backup root and keep their identity across runs.
 
 ### Token refresh
 
@@ -129,7 +129,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 ## Rules that hold everywhere
 
 - **Lock order.** cswap's lock, then Claude Code's credential lock, then its config lock. Never the other way round.
-- **No network under a lock.** A switch does only local I/O under its locks, and the usage store never holds its lock across a fetch. The single deliberate exception is the token refresh described above.
+- **No network under a store lock.** A switch does only local I/O under its locks, and the Claude and agy usage paths never hold a store lock across a fetch. Claude's active token refresh uses Claude Code's credential lock. agy quota collection holds its live profile lock because the agy subprocess can refresh the live credential.
 - **A used refresh token's successor is never dropped.** Once the refresh is posted, the new credential is persisted or stashed, whatever else fails.
 - **A live credential enters a slot only when it is known to belong there.** Writing another account's credential into a slot destroys that slot's only refresh token.
 - **The usage store persists readings and fetch state only.** Labels such as "token expired" are derived on every pass and never written.

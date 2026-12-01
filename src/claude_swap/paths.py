@@ -25,12 +25,15 @@ References:
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
+from hashlib import file_digest
 from pathlib import Path
 
 from claude_swap.exceptions import MigrationError
+from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 
@@ -182,7 +185,7 @@ def _target_has_meaningful_data(target: Path) -> bool:
 
 
 def _wipe_throwaway_artifacts(target: Path) -> None:
-    """Remove cache dir / log files so shutil.move can land on target."""
+    """Remove cache dir / log files so the legacy backup can land on target."""
     try:
         entries = list(target.iterdir())
     except (FileNotFoundError, NotADirectoryError):
@@ -196,39 +199,26 @@ def _wipe_throwaway_artifacts(target: Path) -> None:
 
 
 def migration_flag_for(target: Path) -> Path:
-    """The interrupted-migration flag for ``target``: a SIBLING of the
-    backup root, not a child.
-
-    Spell it here only -- this flag is what turns the collision refusal
-    below into an rmtree of the destination, and a second copy drifts.
-    """
+    """Return the migration phase file beside the backup root."""
     return target.parent / f".{target.name}.migrating"
+
+
+_VERIFIED_COPY = b"verified-copy\n"
 
 
 def migrate_legacy_backup_dir(target: Path) -> bool:
     """Move the legacy backup directory to ``target`` if needed.
 
-    Uses ``shutil.move`` (atomic ``rename`` on same FS; copy + unlink across
-    FS) serialized across callers by a sibling lock and guarded by a
-    ``<target>.migrating`` flag file. Touching the flag
-    *before* the move and removing it *after* lets us tell an interrupted
-    migration apart from a foreign collision on the next run:
+    A sibling lock serializes moves. A same-filesystem move is a rename.
+    Across filesystems, copy to a sibling directory, verify it against the
+    source, then record that it is ready and rename it onto the destination.
+    After publication, the phase file directs retries to finish source cleanup
+    and preserve the published copy.
 
-    * Flag present, legacy still there → resume (discard any partial target
-      and retry). If it contains agy data, keep both trees for recovery.
-    * Flag present, legacy gone → previous run completed but didn't get to
-      clean the flag; just unlink it.
-    * No flag, both paths exist → genuine collision, refuse — *unless* the
-      target only holds throwaway artifacts (cache/, log files) that any
-      prior cswap run may have laid down before legacy reappeared (e.g.
-      first run on a fresh box, then legacy synced in from another machine).
-      In that case wipe the artifacts and migrate normally.
-
-    Returns:
-        True if the move ran in this call, False if it was a no-op.
-
-    Raises:
-        MigrationError: on a genuine collision, or when ``shutil.move`` fails.
+    An empty phase file can also come from a move without a verified copy.
+    Preserve destination slot data in that ambiguous state. Without a phase
+    file, a destination holding anything beyond caches and logs is a collision.
+    Returns True when this call moves data or finishes source cleanup.
     """
     legacy = get_legacy_backup_root()
     try:
@@ -240,9 +230,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
 
     flag = migration_flag_for(target)
 
-    if not legacy.exists():
-        # Successful prior run that died before unlinking the flag.
-        flag.unlink(missing_ok=True)
+    if not legacy.exists() and not flag.exists():
         return False
 
     lock = FileLock(flag.with_suffix(".migration.lock"))
@@ -257,14 +245,18 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
 
 
 def _migrate_pending_legacy(legacy: Path, target: Path, flag: Path) -> bool:
+    staged = flag.with_suffix(".migration-copy")
+    if flag.exists() and flag.read_bytes() == _VERIFIED_COPY:
+        return _finish_cross_device_move(legacy, target, staged, flag)
+
     if not legacy.exists():
         flag.unlink(missing_ok=True)
         return False
 
     if flag.exists():
-        if os.path.lexists(target / "agy"):
+        if any(os.path.lexists(target / name) for name in ("agy", "configs", "credentials")):
             raise MigrationError(
-                f"Interrupted migration from {legacy} found agy data in {target}. "
+                f"Interrupted migration from {legacy} found account data in {target}. "
                 "Both backups were kept for recovery."
             )
         if target.exists():
@@ -280,6 +272,71 @@ def _migrate_pending_legacy(legacy: Path, target: Path, flag: Path) -> bool:
 
     target.parent.mkdir(parents=True, exist_ok=True)
     flag.touch()
-    shutil.move(legacy, target)
+    if os.path.lexists(staged):
+        shutil.rmtree(staged)
+    try:
+        legacy.rename(target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.copytree(legacy, staged, symlinks=True)
+        _verify_backup_copy(legacy, staged)
+        atomic_write_bytes(flag, _VERIFIED_COPY)
+        return _finish_cross_device_move(legacy, target, staged, flag)
     flag.unlink()
     return True
+
+
+def _verify_backup_copy(source: Path, copied: Path) -> None:
+    """Check the staged tree and flush it before allowing source removal."""
+    originals = {entry.name: entry for entry in source.iterdir()}
+    if originals.keys() != {entry.name for entry in copied.iterdir()}:
+        raise OSError(errno.EIO, "Staged backup does not match the source")
+    for name, original in originals.items():
+        destination = copied / name
+        if original.is_symlink() and destination.is_symlink():
+            if os.readlink(original) == os.readlink(destination):
+                continue
+        elif not original.is_symlink() and not destination.is_symlink():
+            if original.is_dir() and destination.is_dir():
+                _verify_backup_copy(original, destination)
+                continue
+            if original.is_file() and destination.is_file():
+                with original.open("rb") as src, destination.open("rb") as dst:
+                    if file_digest(src, "sha256").digest() == file_digest(dst, "sha256").digest():
+                        if os.name != "nt":
+                            os.fsync(dst.fileno())
+                        continue
+        raise OSError(errno.EIO, "Staged backup does not match the source")
+    _sync_migration_directory(copied)
+
+
+def _sync_migration_directory(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _finish_cross_device_move(legacy: Path, target: Path, staged: Path, flag: Path) -> bool:
+    publish = os.path.lexists(staged)
+    if publish:
+        if os.path.lexists(target) or staged.is_symlink() or not staged.is_dir():
+            raise MigrationError("Unexpected backup paths during migration. Both backups were kept.")
+        staged.rename(target)
+    elif target.is_symlink() or not target.is_dir():
+        raise MigrationError("Could not locate the verified backup. The legacy backup was kept.")
+
+    # Make the publication and its phase durable before deleting anything.
+    _sync_migration_directory(target.parent)
+    cleanup = os.path.lexists(legacy)
+    if cleanup:
+        if legacy.is_symlink():
+            legacy.unlink()
+        else:
+            shutil.rmtree(legacy)
+    _sync_migration_directory(legacy.parent)
+    flag.unlink()
+    return publish or cleanup

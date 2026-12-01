@@ -7,7 +7,9 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -339,14 +341,14 @@ class TestMigrateLegacyBackupDir:
         (legacy / "sequence.json").write_text("{}")
         target = isolated_home / ".local" / "share" / "claude-swap"
 
-        def exploding_move(*args, **kwargs):
+        def exploding_rename(*args, **kwargs):
             raise PermissionError("simulated EACCES")
 
-        monkeypatch.setattr("claude_swap.paths.shutil.move", exploding_move)
+        monkeypatch.setattr("claude_swap.paths.os.rename", exploding_rename)
 
         with pytest.raises(MigrationError, match="failed"):
             migrate_legacy_backup_dir(target)
-        # Legacy untouched (the real shutil.move was never called).
+        # Legacy untouched.
         assert (legacy / "sequence.json").read_text() == "{}"
 
     def test_preserves_file_modes(self, isolated_home: Path):
@@ -364,3 +366,106 @@ class TestMigrateLegacyBackupDir:
         moved = target / "credentials" / ".creds-1-user@example.com.enc"
         assert moved.stat().st_mode & 0o777 == 0o600
         assert (target / "credentials").stat().st_mode & 0o777 == 0o700
+
+    def test_cross_device_retry_preserves_published_slots(self, isolated_home, monkeypatch):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        target = isolated_home / "xdg" / "claude-swap"
+        first = Path("credentials/.creds-1-first@example.com.enc")
+        second = Path("credentials/.creds-2-second@example.com.enc")
+        (legacy / first).parent.mkdir(parents=True)
+        (legacy / first).write_bytes(b"first fake login")
+        (legacy / second).write_bytes(b"second fake login")
+        rename = os.rename
+        rmtree = shutil.rmtree
+        interrupted = False
+
+        def cross_device(src, dst, *args, **kwargs):
+            if Path(src) == legacy:
+                raise OSError(errno.EXDEV, "different filesystem")
+            return rename(src, dst, *args, **kwargs)
+
+        def interrupt_cleanup(path, *args, **kwargs):
+            nonlocal interrupted
+            if Path(path) == legacy and not interrupted:
+                interrupted = True
+                (legacy / first).unlink()
+                raise KeyboardInterrupt
+            return rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rename", cross_device)
+        monkeypatch.setattr(shutil, "rmtree", interrupt_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            migrate_legacy_backup_dir(target)
+        assert (target / first).read_bytes() == b"first fake login"
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert (target / first).read_bytes() == b"first fake login"
+        assert (target / second).read_bytes() == b"second fake login"
+
+    def test_blank_phase_keeps_destination_with_claude_credentials(self, isolated_home):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_bytes(b"partial legacy")
+        target = isolated_home / "xdg" / "claude-swap"
+        token = target / "credentials" / ".creds-1-fake@example.com.enc"
+        token.parent.mkdir(parents=True)
+        token.write_bytes(b"only fake credential copy")
+        (target.parent / f".{target.name}.migrating").touch()
+        with pytest.raises(MigrationError, match="Both backups were kept"):
+            migrate_legacy_backup_dir(target)
+        assert token.read_bytes() == b"only fake credential copy"
+        assert (legacy / "sequence.json").read_bytes() == b"partial legacy"
+
+    def test_cross_device_verifies_staged_copy_before_publication(self, isolated_home, monkeypatch):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        target = isolated_home / "xdg" / "claude-swap"
+        legacy.mkdir()
+        (legacy / "sequence.json").write_bytes(b"fake roster")
+        rename = os.rename
+        copytree = shutil.copytree
+
+        def cross_device(src, dst, *args, **kwargs):
+            if Path(src) == legacy:
+                raise OSError(errno.EXDEV, "different filesystem")
+            return rename(src, dst, *args, **kwargs)
+
+        def corrupt_copy(src, dst, *args, **kwargs):
+            result = copytree(src, dst, *args, **kwargs)
+            if Path(src) == legacy:
+                (Path(dst) / "sequence.json").write_bytes(b"bad roster!")
+            return result
+
+        monkeypatch.setattr(os, "rename", cross_device)
+        monkeypatch.setattr(shutil, "copytree", corrupt_copy)
+        with pytest.raises(MigrationError, match="failed"):
+            migrate_legacy_backup_dir(target)
+        assert (legacy / "sequence.json").read_bytes() == b"fake roster"
+        assert not target.exists()
+
+    def test_cross_device_resumes_verified_copy_before_publication(self, isolated_home, monkeypatch):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        target = isolated_home / "xdg" / "claude-swap"
+        legacy.mkdir()
+        (legacy / "sequence.json").write_bytes(b"fake roster")
+        rename = os.rename
+        publication_interrupted = False
+
+        def cross_device(src, dst, *args, **kwargs):
+            nonlocal publication_interrupted
+            if Path(src) == legacy:
+                raise OSError(errno.EXDEV, "different filesystem")
+            if Path(dst) == target and not publication_interrupted:
+                publication_interrupted = True
+                raise KeyboardInterrupt
+            return rename(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "rename", cross_device)
+        with pytest.raises(KeyboardInterrupt):
+            migrate_legacy_backup_dir(target)
+        assert (legacy / "sequence.json").read_bytes() == b"fake roster"
+        assert not target.exists()
+
+        with patch.object(shutil, "copytree", side_effect=AssertionError("copied again")):
+            assert migrate_legacy_backup_dir(target) is True
+        assert (target / "sequence.json").read_bytes() == b"fake roster"
+        assert not legacy.exists()

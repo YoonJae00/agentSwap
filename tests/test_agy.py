@@ -435,20 +435,20 @@ def test_agy_and_claude_serialize_pending_backup_migration(temp_home, monkeypatc
     root = paths.get_backup_root()
     _sign_in(temp_home, "agy@example.com", "AGY")
     manager = AgyManager(home=temp_home, process_finder=lambda: [])
-    move = paths.shutil.move
+    rename = os.rename
     copying = Event()
     release = Event()
 
-    def paused_move(source, target):
+    def paused_rename(source, target):
         if copying.is_set():
             raise OSError("concurrent migration")
         target.mkdir()
         copying.set()
         assert release.wait(5)
         target.rmdir()
-        return move(source, target)
+        return rename(source, target)
 
-    with patch.object(paths.shutil, "move", side_effect=paused_move), ThreadPoolExecutor(2) as pool:
+    with patch.object(os, "rename", side_effect=paused_rename), ThreadPoolExecutor(2) as pool:
         agy = pool.submit(manager.add)
         try:
             assert copying.wait(5)
@@ -723,3 +723,154 @@ def test_agy_errors_redact_email_and_quota_rejects_untrusted_labels(manager, tem
     code, out, err = _run_cli(["agy", "switch", "1", secret_email], capsys)
     assert code == 2
     assert secret_email not in out + err
+
+
+def test_login_retains_token_if_interrupted_restoring_sigint(manager, monkeypatch):
+    @contextmanager
+    def interrupted_signal_restore():
+        yield
+        raise KeyboardInterrupt
+
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "new@example.com", "NEW")
+
+    monkeypatch.setattr(agy_module, "_sigint_to_child", interrupted_signal_restore)
+    monkeypatch.setattr(agy_module.subprocess, "run", sign_in)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+    with pytest.raises(KeyboardInterrupt):
+        manager.login()
+    scratch, = manager.backup_dir.glob("signin-*")
+    assert _live(scratch) == _token("new@example.com", "NEW")
+    assert manager.accounts() == []
+
+
+def test_login_keeps_existing_incomplete_scratch_token(manager, monkeypatch):
+    def sign_in(*args, cwd, **kwargs):
+        path = paths.get_agy_token_path(cwd)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'{"id_token_email":"new@example.com"}')
+
+    monkeypatch.setattr(agy_module.subprocess, "run", sign_in)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+    with pytest.raises(AgyError, match="Sign-in kept"):
+        manager.login()
+    scratch, = manager.backup_dir.glob("signin-*")
+    assert _live(scratch) == b'{"id_token_email":"new@example.com"}'
+
+
+def test_same_account_relogin_reports_incomplete_live_and_keeps_both(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+    old_slot = manager.backup_dir / "slots" / "2" / agy_module.TOKEN_NAME
+    incomplete = b'{"id_token_email":"b@example.com","token":{"access_token":"old"}}'
+    manager.live_token_path.write_bytes(incomplete)
+
+    def sign_in(*args, cwd, **kwargs):
+        _sign_in(cwd, "b@example.com", "NEW")
+
+    monkeypatch.setattr(agy_module.subprocess, "run", sign_in)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+    with pytest.raises(AgyError, match="incomplete.*move|incomplete.*Move") as error:
+        manager.login()
+    assert "Sign-in kept" in str(error.value)
+    assert _live(temp_home) == incomplete
+    assert old_slot.read_bytes() == _token("b@example.com", "B1")
+    scratch, = manager.backup_dir.glob("signin-*")
+    assert _live(scratch) == _token("b@example.com", "NEW")
+
+
+def test_usage_cannot_overlap_switch_even_with_force(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+    usage_started = Event()
+    release_usage = Event()
+
+    def quota(*args, **kwargs):
+        usage_started.set()
+        assert release_usage.wait(5)
+        return agy_module.subprocess.CompletedProcess(
+            args, 0, "Gemini Models\tWeekly Limit Remaining\t49%\t2026-12-08T07:10:49Z"
+        )
+
+    # Different XDG roots may still manage the same default live profile.
+    switcher = AgyManager(
+        home=temp_home, backup_dir=temp_home / "other-root" / "agy", process_finder=lambda: []
+    )
+    assert switcher.add()[1]
+    _sign_in(temp_home, "a@example.com", "A1")
+    assert switcher.add()[1]
+    monkeypatch.setattr(agy_module.subprocess, "run", quota)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+    with ThreadPoolExecutor(1) as pool:
+        reading = pool.submit(manager.usage)
+        try:
+            assert usage_started.wait(5)
+            with pytest.raises(AgyError, match="live agy profile"):
+                switcher.switch("1", force=True)
+            assert _live(temp_home) == _token("a@example.com", "A1")
+        finally:
+            release_usage.set()
+        assert reading.result()[1] == "a@example.com"
+    assert switcher.switch("1")["changed"]
+
+
+def test_usage_refuses_quota_when_external_login_changed(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+
+    def quota(*args, **kwargs):
+        _sign_in(temp_home, "a@example.com", "A1")
+        return agy_module.subprocess.CompletedProcess(
+            args, 0, "Gemini Models\tWeekly Limit Remaining\t49%\t2026-12-08T07:10:49Z"
+        )
+
+    monkeypatch.setattr(agy_module.subprocess, "run", quota)
+    monkeypatch.setattr(manager, "agy_bin", lambda: "fake-agy")
+    with pytest.raises(AgyError, match="changed during"):
+        manager.usage()
+
+
+def test_agy_migration_failure_does_not_print_credential_path(temp_home, monkeypatch, capsys):
+    email = "private-claude@example.com"
+
+    def fail_copy(target):
+        raise MigrationError(f"Copy failed for credentials/.creds-1-{email}.enc")
+
+    monkeypatch.setattr(paths, "migrate_legacy_backup_dir", fail_copy)
+    _sign_in(temp_home, "agy@example.com", "AGY")
+    code, out, err = _run_cli(["agy", "add"], capsys)
+    assert code == 1
+    assert "migration" in (out + err).lower()
+    assert email not in out + err
+
+
+def test_remove_reports_failure_and_keeps_slot_addressable(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+    slot = manager.backup_dir / "slots" / "2"
+    token = slot / agy_module.TOKEN_NAME
+    rmtree = agy_module.shutil.rmtree
+
+    def fail_remove(path, *, ignore_errors=False):
+        if path == slot:
+            if not ignore_errors:
+                raise PermissionError("simulated denial")
+            return
+        return rmtree(path, ignore_errors=ignore_errors)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(agy_module.shutil, "rmtree", fail_remove)
+        with pytest.raises(AgyError, match="remove.*slot"):
+            manager.remove("2")
+    assert manager.resolve("2").email == "b@example.com"
+    assert token.read_bytes() == _token("b@example.com", "B1")
+    assert manager.remove("2").number == 2
+    assert not slot.exists()
+
+
+def test_remove_can_retry_after_index_write_fails(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    slot = manager.backup_dir / "slots" / "2"
+    with patch.object(manager, "_save_accounts", side_effect=OSError("index write failed")):
+        with pytest.raises(OSError):
+            manager.remove("2")
+    assert not slot.exists()
+    assert manager.resolve("2").email == "b@example.com"
+    assert manager.remove("2").number == 2
+    assert [account.number for account in manager.accounts()] == [1]

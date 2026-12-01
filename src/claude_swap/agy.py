@@ -25,7 +25,9 @@ Storage, under ``<backup root>/agy`` and separate from the Claude Code slots:
 The store and sign-in locks are siblings of the backup root so purge cannot
 unlink a lock held by another command. Purge takes the sign-in lock first.
 The sign-in lock protects scratch lifetime, and the store lock protects local
-state changes. agy runs interactively with no store lock held.
+state changes. A separate lock beside the live profile also covers quota
+collection. It precedes the store lock and is shared across backup roots.
+External agy processes do not take it and must stay stopped during a switch.
 
 A switch, under the lock: refuse while an agy process runs (it would write
 its own login back over the new one at its next refresh) unless forced; copy
@@ -57,7 +59,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from claude_swap import paths, spawn
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, MigrationError
 from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
 from claude_swap.models import normalize_alias
@@ -116,26 +118,33 @@ class QuotaRow:
         }
 
 
-def token_email(data: bytes | None) -> str | None:
-    """The account email of a structurally complete agy OAuth login."""
+def _parse_login(data: bytes | None) -> dict:
     if not data:
-        return None
+        return {}
     try:
         obj = json.loads(data)
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _identity_email(obj: dict) -> str | None:
+    email = obj.get("id_token_email")
+    if isinstance(email, str) and _EMAIL_RE.fullmatch(email.strip()):
+        return email.strip()
+    return None
+
+
+def token_email(data: bytes | None) -> str | None:
+    """The account email of a structurally complete agy OAuth login."""
+    obj = _parse_login(data)
     token = obj.get("token")
     if not isinstance(token, dict) or not all(
         isinstance(token.get(key), str) and token[key].strip()
         for key in ("access_token", "refresh_token")
     ):
         return None
-    email = obj.get("id_token_email")
-    if isinstance(email, str) and _EMAIL_RE.fullmatch(email.strip()):
-        return email.strip()
-    return None
+    return _identity_email(obj)
 
 
 def _same(a: str | None, b: str | None) -> bool:
@@ -284,10 +293,14 @@ class AgyManager:
 
     # -- storage -------------------------------------------------------------
 
-    @contextmanager
-    def _take_lock(self, name: str, *, timeout: float, busy: str):
+    def _backup_lock_path(self, name: str) -> Path:
         root = self.backup_dir.parent
-        lock = FileLock(root.with_name(f".{root.name}.agy-{name}.lock"), timeout=timeout)
+        return root.with_name(f".{root.name}.agy-{name}.lock")
+
+    @staticmethod
+    @contextmanager
+    def _take_lock(path: Path, *, timeout: float, busy: str):
+        lock = FileLock(path, timeout=timeout)
         if not lock.acquire():
             raise AgyError(busy)
         try:
@@ -297,26 +310,45 @@ class AgyManager:
 
     @contextmanager
     def _locked(self):
-        with self._take_lock("store", timeout=10, busy="Another cswap agy command is running"):
+        with self._take_lock(
+            self._backup_lock_path("store"), timeout=10, busy="Another cswap agy command is running"
+        ):
             self._prepare_backup()
             yield
 
     def _signin_lock(self):
         return self._take_lock(
-            "signin", timeout=0, busy="An agy sign-in or cswap purge is running; try again"
+            self._backup_lock_path("signin"),
+            timeout=0,
+            busy="An agy sign-in or cswap purge is running; try again",
+        )
+
+    def _live_locked(self):
+        profile = self.live_token_path.parent.resolve()
+        return self._take_lock(
+            profile.with_name(f".{profile.name}.cswap-live.lock"),
+            timeout=0,
+            busy="Another command is using the live agy profile; try again",
         )
 
     @contextmanager
     def purge_lock(self):
         """Keep purge out of sign-in scratch and serialize it with slot changes."""
         with self._signin_lock(), self._take_lock(
-            "store", timeout=0, busy="Another cswap agy command is running; retry purge"
+            self._backup_lock_path("store"),
+            timeout=0,
+            busy="Another cswap agy command is running; retry purge",
         ):
             yield
 
     def _prepare_backup(self) -> None:
         if self._uses_default_backup:
-            paths.migrate_legacy_backup_dir(self.backup_dir.parent)
+            try:
+                paths.migrate_legacy_backup_dir(self.backup_dir.parent)
+            except MigrationError:
+                raise AgyError(
+                    "Claude backup migration failed. Check the backup locations before retrying."
+                ) from None
         self._ensure_dir(self.backup_dir)
 
     @staticmethod
@@ -452,7 +484,7 @@ class AgyManager:
         """Save the live agy login into its slot, or a new one. Returns (slot, created)."""
         self._require_default_live_home()
         normalized = self._check_alias(alias)
-        with self._locked():
+        with self._live_locked(), self._locked():
             token = _read(self.live_token_path)
             email = token_email(token)
             if email is None:
@@ -471,7 +503,13 @@ class AgyManager:
             self._check_alias_free(accounts, alias, email)
         existing = self._by_email(accounts, email)
         if from_scratch:
-            live = token_email(_read(self.live_token_path))
+            live_token = _read(self.live_token_path)
+            live = token_email(live_token)
+            if live is None and _same(_identity_email(_parse_login(live_token)), email):
+                raise AgyError(
+                    "The live agy login for this account is incomplete. Stop agy and move "
+                    "the live login file aside before restoring the retained sign-in or retrying"
+                )
             if existing is not None or _same(live, email):
                 self._require_default_live_home()
             if _same(live, email):
@@ -542,8 +580,20 @@ class AgyManager:
                 not _same(account.email, expected.email) or account.slot_id != expected.slot_id
             ):
                 raise AgyError("The agy slot changed during confirmation; retry removal")
+            slot = self._slot_dir(account.number)
+            try:
+                try:
+                    slot.lstat()
+                except FileNotFoundError:
+                    # An earlier attempt may have removed the files before the index write.
+                    pass
+                else:
+                    shutil.rmtree(slot)
+            except OSError:
+                raise AgyError(
+                    f"Could not remove agy slot {account.number}; check permissions and retry"
+                ) from None
             self._save_accounts([a for a in accounts if a.number != account.number])
-            shutil.rmtree(self._slot_dir(account.number), ignore_errors=True)
             return account
 
     def next_account(self, accounts: list[AgyAccount] | None = None) -> AgyAccount:
@@ -580,7 +630,7 @@ class AgyManager:
     def switch(self, identifier: str | None = None, *, force: bool = False) -> dict:
         """Make a slot the live agy login. See the module docstring for the steps."""
         self._require_default_live_home()
-        with self._locked():
+        with self._live_locked(), self._locked():
             accounts = self.accounts()
             target = (
                 self.next_account(accounts) if identifier is None
@@ -666,7 +716,7 @@ class AgyManager:
         with self._signin_lock():
             with self._locked():
                 scratch = Path(tempfile.mkdtemp(prefix="signin-", dir=self.backup_dir))
-            retain = False
+            discard = False
             try:
                 env = dict(os.environ)
                 for name in _REDIRECTING_ENV:
@@ -676,24 +726,27 @@ class AgyManager:
                 with _sigint_to_child():
                     subprocess.run([agy], cwd=scratch, env=env, check=False)
                 token_path = paths.get_agy_token_path(scratch)
-                retain = True
                 token = _read(token_path)
+                if token is None:
+                    try:
+                        token_path.lstat()
+                    except FileNotFoundError:
+                        discard = True
                 email = token_email(token)
                 if email is None:
-                    retain = False
                     raise AgyError("No agy sign-in was completed; nothing was saved")
                 project = _read(paths.get_agy_cli_dir(scratch) / PROJECT_CACHE)
-                with self._locked():
+                with self._live_locked(), self._locked():
                     result = self._save_login(email, token, project, normalized, from_scratch=True)
-                retain = False
+                discard = True
                 return result
             except (ClaudeSwitchError, OSError) as e:
-                if retain:
+                if not discard:
                     reason = str(e) if isinstance(e, ClaudeSwitchError) else "Could not save agy sign-in"
                     raise AgyError(f"{reason}. Sign-in kept in agy/{scratch.name}") from e
                 raise
             finally:
-                if not retain:
+                if discard:
                     try:
                         shutil.rmtree(scratch)
                     except FileNotFoundError:
@@ -709,26 +762,30 @@ class AgyManager:
         Only the live account: reading another one would mean running agy
         with that slot's token, which agy may refresh and rewrite.
         """
-        email = self.live_email()
-        if email is None:
-            raise AgyError("agy is not signed in")
-        account = self._by_email(self.accounts(), email)
-        agy = self.agy_bin()
-        with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
-            try:
-                result = subprocess.run(
-                    [agy, "-p", "/quota"],
-                    cwd=cwd,
-                    env={**os.environ, "NO_COLOR": "1"},
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=QUOTA_TIMEOUT_S,
-                )
-            except subprocess.TimeoutExpired as e:
-                raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
-            except OSError as e:
-                raise AgyError("Could not run agy") from e
+        self._require_default_live_home()
+        with self._live_locked():
+            email = self.live_email()
+            if email is None:
+                raise AgyError("agy is not signed in")
+            account = self._by_email(self.accounts(), email)
+            agy = self.agy_bin()
+            with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
+                try:
+                    result = subprocess.run(
+                        [agy, "-p", "/quota"],
+                        cwd=cwd,
+                        env={**os.environ, "NO_COLOR": "1"},
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=QUOTA_TIMEOUT_S,
+                    )
+                except subprocess.TimeoutExpired as e:
+                    raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
+                except OSError as e:
+                    raise AgyError("Could not run agy") from e
+            if result.returncode == 0 and not _same(self.live_email(), email):
+                raise AgyError("The live agy account changed during quota collection; retry")
         if result.returncode == 2:
             raise AgyError("agy /quota is not available for API key logins")
         if result.returncode != 0:
