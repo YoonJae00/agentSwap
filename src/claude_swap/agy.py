@@ -35,17 +35,22 @@ and plain UTF-8 on read.
 
 How cswap manages the live login per host:
 
-- **macOS (Keychain)**: unless ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1|true``,
-  cswap reads ``service="gemini"``, ``account="antigravity"`` via
+- **macOS (Keychain)**: unless ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1|true`` or
+  ``cache/antigravity-keyring-unavailable`` is active (< 1 hour old), cswap
+  reads ``service="gemini"``, ``account="antigravity"`` via
   :mod:`claude_swap.macos_keychain` (``/usr/bin/security``), decoding
   ``go-keyring-base64:``, hex or raw UTF-8, and falls back to the token file
   when no Keychain item exists (or over SSH if Keychain is locked). Switching
-  writes compact single-line ASCII JSON to Keychain and removes any stale
-  same-account file copy.
-- **Linux Secret Service**: when ``org.freedesktop.secrets`` is active on the
-  session bus (not SSH/container/WSL and not forced to file), cswap refuses
-  live writes unless ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`` is set or
-  ``--allow-keyring`` is passed, rather than guessing D-Bus collection layout.
+  publishes to the same backend it read from; Keychain writes use stdin-only
+  ``security -i`` (``-w``, never falling back to argv) and only unlink a stale
+  file after verifying its bytes match the published/slot copy or rescuing a
+  distinct managed copy into its owning slot.
+- **Linux Secret Service**: probes ``NameHasOwner`` and
+  ``ListActivatableNames`` for ``org.freedesktop.secrets`` (cached per manager)
+  when D-Bus is present (not SSH/container/WSL/marker/force-file). Active or
+  activatable Secret Service refuses live writes unless
+  ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`` is set or ``--allow-keyring`` is
+  passed; probe failure emits a warning rather than silently assuming absent.
 - **Scratch sign-in (``cswap agy login``)**: always sets
   ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`` and drops ``DBUS_SESSION_BUS_ADDRESS``
   so scratch sign-ins never touch macOS Keychain or Linux Secret Service.
@@ -114,6 +119,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -137,11 +143,15 @@ SCHEMA_VERSION = 1
 TOKEN_NAME = "oauth-token"
 PROJECT_NAME = "default_project_id.txt"
 PROJECT_CACHE = Path("cache") / PROJECT_NAME
+KEYRING_MARKER_CACHE = Path("cache") / "antigravity-keyring-unavailable"
+KEYRING_MARKER_TTL_S = 3600.0
 KEYRING_SERVICE = "gemini"
 KEYRING_ACCOUNT = "antigravity"
 _GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
 _FORCE_FILE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _MAX_RECOVERED_PER_SLOT = 5
+_SECRET_SERVICE_CACHE_TTL_S = 300.0
+_REAL_SUBPROCESS_RUN = subprocess.run
 # Environment variables in agy 1.5.21 that point it at another state directory
 # or project; a scratch sign-in drops them so it cannot reach the real ones.
 _REDIRECTING_ENV = ("ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_PROJECT_ID", "GEMINI_DEFAULT_PROJECT")
@@ -306,20 +316,21 @@ def _linux_dbus_present() -> bool:
         return False
 
 
-def _linux_secret_service_active() -> bool:
-    """Whether a Linux D-Bus Secret Service daemon currently owns the bus name.
+def _linux_secret_service_state() -> str:
+    """Detect Linux D-Bus Secret Service availability: ``active``, ``absent``, or ``unknown``.
 
     Mirrors ``codeassistclient.shouldBypassKeyring`` first so headless/SSH/
-    container/WSL hosts never spawn a probe, then performs a read-only
-    ``NameHasOwner("org.freedesktop.secrets")`` check without unlocking or
-    reading any keyring item.
+    container/WSL hosts never spawn a probe. Otherwise performs read-only D-Bus
+    ``NameHasOwner`` and ``ListActivatableNames`` queries for
+    ``org.freedesktop.secrets`` (catching installed-but-unstarted daemons like
+    gnome-keyring) without unlocking or reading any keyring item.
     """
     if not sys.platform.startswith("linux"):
-        return False
+        return "absent"
     if _force_file_storage() or _is_ssh_session() or _is_container_or_wsl():
-        return False
+        return "absent"
     if not _linux_dbus_present():
-        return False
+        return "absent"
     probes = (
         (
             "busctl",
@@ -329,6 +340,11 @@ def _linux_secret_service_active() -> bool:
                 "org.freedesktop.DBus", "NameHasOwner", "s", "org.freedesktop.secrets",
             ],
             "b true",
+            [
+                "busctl", "--user", "--no-pager", "call",
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "ListActivatableNames",
+            ],
         ),
         (
             "dbus-send",
@@ -338,26 +354,51 @@ def _linux_secret_service_active() -> bool:
                 "org.freedesktop.DBus.NameHasOwner", "string:org.freedesktop.secrets",
             ],
             "boolean true",
+            [
+                "dbus-send", "--session", "--dest=org.freedesktop.DBus",
+                "--type=method_call", "--print-reply", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ListActivatableNames",
+            ],
         ),
     )
-    for binary, cmd, match in probes:
+    for binary, owner_cmd, owner_match, activatable_cmd in probes:
         resolved = shutil.which(binary)
         if not resolved:
             continue
         try:
-            result = spawn.run(
-                [resolved, *cmd[1:]],
+            owner_res = spawn.run(
+                [resolved, *owner_cmd[1:]],
                 capture_output=True,
                 text=True,
                 errors="replace",
                 timeout=2.0,
             )
         except (OSError, subprocess.SubprocessError):
-            return False
-        if result.returncode == 0:
-            return match in result.stdout
-        return False
-    return False
+            return "unknown"
+        if owner_res.returncode != 0:
+            return "unknown"
+        if owner_match in owner_res.stdout:
+            return "active"
+        try:
+            act_res = spawn.run(
+                [resolved, *activatable_cmd[1:]],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+        if act_res.returncode != 0:
+            return "unknown"
+        if '"org.freedesktop.secrets"' in act_res.stdout:
+            return "active"
+        return "absent"
+    return "unknown"
+
+
+def _linux_secret_service_active() -> bool:
+    return _linux_secret_service_state() == "active"
 
 
 def _decode_macos_keychain_token(raw: str) -> bytes:
@@ -515,6 +556,7 @@ class AgyManager:
         agy_bin: str | None = None,
         process_finder: Callable[[], list[int] | None] | None = None,
         secret_service_checker: Callable[[], bool] | None = None,
+        secret_service_state: Callable[[], str] | None = None,
     ):
         self.backup_dir = backup_dir if backup_dir is not None else paths.get_agy_backup_dir()
         self._uses_default_backup = backup_dir is None
@@ -522,6 +564,10 @@ class AgyManager:
         self._agy_bin = agy_bin
         self._process_finder = process_finder
         self._secret_service_checker = secret_service_checker
+        self._secret_service_state_fn = secret_service_state
+        self._secret_service_cache: tuple[tuple, float, str] | None = None
+        self._quota_proc_lock = threading.Lock()
+        self._active_quota_proc: subprocess.Popen | None = None
 
     # -- paths ---------------------------------------------------------------
 
@@ -532,6 +578,10 @@ class AgyManager:
     @property
     def live_project_path(self) -> Path:
         return paths.get_agy_cli_dir(self.home) / PROJECT_CACHE
+
+    @property
+    def live_keyring_marker_path(self) -> Path:
+        return paths.get_agy_cli_dir(self.home) / KEYRING_MARKER_CACHE
 
     @property
     def accounts_path(self) -> Path:
@@ -715,17 +765,58 @@ class AgyManager:
         if os.environ.get("ANTIGRAVITY_GEMINI_DIR"):
             raise AgyError("Unset ANTIGRAVITY_GEMINI_DIR before managing the live agy login")
 
-    @staticmethod
-    def _uses_macos_keychain() -> bool:
-        return sys.platform == "darwin" and not _force_file_storage()
+    def _keyring_recently_unavailable(self) -> bool:
+        """Whether agy's 1-hour keyring timeout marker is currently active."""
+        try:
+            st = self.live_keyring_marker_path.stat()
+        except OSError:
+            return False
+        return (time.time() - st.st_mtime) < KEYRING_MARKER_TTL_S
+
+    def _uses_macos_keychain(self) -> bool:
+        return (
+            sys.platform == "darwin"
+            and not _force_file_storage()
+            and not self._keyring_recently_unavailable()
+        )
+
+    def _linux_secret_service_status(self) -> str:
+        """Cached Linux Secret Service state: ``active``, ``absent``, or ``unknown``."""
+        if self._secret_service_checker is not None:
+            return "active" if self._secret_service_checker() else "absent"
+        if self._keyring_recently_unavailable():
+            return "absent"
+        env_key = (
+            sys.platform,
+            os.environ.get(_FORCE_FILE_ENV),
+            os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+            os.environ.get("SSH_TTY"),
+            os.environ.get("SSH_CLIENT"),
+            os.environ.get("SSH_CONNECTION"),
+        )
+        now = time.monotonic()
+        cached = self._secret_service_cache
+        if cached is not None and cached[0] == env_key and (now - cached[1]) < _SECRET_SERVICE_CACHE_TTL_S:
+            return cached[2]
+        fn = self._secret_service_state_fn or _linux_secret_service_state
+        state = fn()
+        self._secret_service_cache = (env_key, now, state)
+        return state
 
     def _is_linux_secret_service_active(self) -> bool:
-        checker = self._secret_service_checker or _linux_secret_service_active
-        return checker()
+        return self._linux_secret_service_status() == "active"
 
     def _require_no_linux_keyring(self, *, allow_keyring: bool = False) -> list[str]:
-        if not self._is_linux_secret_service_active():
+        state = self._linux_secret_service_status()
+        if state == "absent":
             return []
+        if state == "unknown":
+            msg = (
+                "Linux D-Bus session bus is present, but org.freedesktop.secrets could not be "
+                "verified; set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 if a keyring daemon is installed."
+            )
+            _logger.warning(msg)
+            return [msg]
         if allow_keyring:
             return [
                 "Linux Secret Service (org.freedesktop.secrets) is active; agy prefers "
@@ -740,7 +831,8 @@ class AgyManager:
     def _read_live_login(self) -> tuple[bytes | None, str]:
         """Read the active agy login and report which backend held it.
 
-        On macOS (unless ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE`` is set), mirrors
+        On macOS (unless ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE`` is set or the
+        1-hour timeout marker is active), mirrors
         ``compositeTokenStorage.LoadStoredToken``: Keychain first
         (``service="gemini"``, ``account="antigravity"``), falling back to the
         token file when no Keychain item exists or over SSH when Keychain is
@@ -804,20 +896,20 @@ class AgyManager:
 
     def _selection_change(
         self, accounts: list[AgyAccount]
-    ) -> tuple[AgyAccount, AgyAccount, bytes] | None:
+    ) -> tuple[AgyAccount, AgyAccount, bytes, str] | None:
         selected = self._read_selection()
         if selected is None:
             return None
         wanted = next((a for a in accounts if self._selection(a) == selected), None)
         if wanted is None:
             return None
-        token, _ = self._read_live_login()
+        token, backend = self._read_live_login()
         actual = self._by_email(accounts, token_email(token))
         if actual is None:
             return None
         if actual == wanted and token == _read(self._slot_dir(actual.storage_number) / TOKEN_NAME):
             return None
-        return wanted, actual, token
+        return wanted, actual, token, backend
 
     @staticmethod
     def _is_fresh_direct_login(displaced: bytes, backup: bytes | None, owner: AgyAccount) -> bool:
@@ -856,7 +948,7 @@ class AgyManager:
         drift = self._selection_change(accounts)
         if drift is None:
             return
-        wanted, actual, displaced = drift
+        wanted, actual, displaced, live_backend = drift
         if actual == wanted:
             self._rescue_displaced(actual, displaced)
             return
@@ -879,7 +971,7 @@ class AgyManager:
         self._rescue_displaced(actual, displaced)
         if wait_idle:
             self._switch_process_warnings(wait_idle=True)
-        self._publish_live(token, project, expected=displaced)
+        self._publish_live(token, project, expected=displaced, backend=live_backend)
         _logger.info("Restored agy slot %s after saving a login from slot %s",
                      wanted.number, actual.number)
 
@@ -904,12 +996,12 @@ class AgyManager:
                 os.utime(path, None)
             except OSError:
                 pass
-        self._prune_recovered(folder, keep=path)
+        self._prune_recovered(folder, keep=path, slot_number=owner.number)
         sync_directory(folder)
         sync_directory(folder.parent)
 
     @staticmethod
-    def _prune_recovered(folder: Path, *, keep: Path) -> None:
+    def _prune_recovered(folder: Path, *, keep: Path, slot_number: int) -> None:
         entries: list[tuple[int, str, Path]] = []
         for entry in folder.glob("*.json"):
             if entry == keep:
@@ -920,8 +1012,17 @@ class AgyManager:
                 continue
             entries.append((mtime_ns, entry.name, entry))
         entries.sort(reverse=True)
-        for _, _, stale in entries[_MAX_RECOVERED_PER_SLOT - 1:]:
+        stale_entries = entries[_MAX_RECOVERED_PER_SLOT - 1:]
+        if not stale_entries:
+            return
+        for _, _, stale in stale_entries:
             stale.unlink(missing_ok=True)
+        _logger.warning(
+            "Pruned %d oldest recovered agy login(s) in slot %s (keeping newest %d)",
+            len(stale_entries),
+            slot_number,
+            _MAX_RECOVERED_PER_SLOT,
+        )
 
     def _rescue_displaced(self, owner: AgyAccount, displaced: bytes) -> None:
         path = self._slot_dir(owner.storage_number) / TOKEN_NAME
@@ -929,24 +1030,23 @@ class AgyManager:
         if backup == displaced:
             return
         same_owner = _same(token_email(backup), owner.email)
+        old_rt, new_rt = _refresh_token(backup), _refresh_token(displaced)
+        same_rt = old_rt is not None and old_rt == new_rt
         if same_owner:
             self._warn_if_refresh_changed(owner, backup, displaced)
         found = _credential_expiry(displaced)
         saved = _credential_expiry(backup) if backup is not None else None
-        # Advance the slot for a strictly newer expiry of the same account
-        # without archiving the strictly older generation.
+        # Advance the slot on a strictly newer expiry of the same account.
+        # Only skip archiving when the refresh token is unchanged (routine
+        # access-token refresh); preserve backup if refresh_token differs.
         if same_owner and found is not None and saved is not None and found > saved:
+            if not same_rt and backup is not None:
+                self._archive_login(owner, backup)
             atomic_write_bytes(path, displaced)
             sync_directory(path.parent)
             return
         # Skip archiving a strictly older access-token copy with the same refresh token.
-        if (
-            same_owner
-            and found is not None
-            and saved is not None
-            and found < saved
-            and _refresh_token(backup) == _refresh_token(displaced)
-        ):
+        if same_owner and found is not None and saved is not None and found < saved and same_rt:
             return
         self._archive_login(owner, displaced)
 
@@ -955,12 +1055,14 @@ class AgyManager:
         backup = _read(path)
         if _same(token_email(backup), owner.email) and backup != token:
             self._warn_if_refresh_changed(owner, backup, token)
+            old_rt, new_rt = _refresh_token(backup), _refresh_token(token)
+            same_rt = old_rt is not None and old_rt == new_rt
             found, saved = _credential_expiry(token), _credential_expiry(backup)
             if found is not None and saved is not None and found < saved:
-                if _refresh_token(backup) != _refresh_token(token):
+                if not same_rt:
                     self._archive_login(owner, token)
                 return
-            if found is None or saved is None or found == saved:
+            if found is None or saved is None or found == saved or not same_rt:
                 self._archive_login(owner, backup)
         self._store_slot(owner.storage_number, token, project)
         sync_directory(path.parent)
@@ -1026,10 +1128,16 @@ class AgyManager:
             "reconcilePending": pending_wanted is not None,
             "selectedNumber": pending_wanted.number if pending_wanted is not None else None,
         }
-        if self._is_linux_secret_service_active():
+        ss_state = self._linux_secret_service_status()
+        if ss_state == "active":
             state["keyringWarning"] = (
                 "Linux Secret Service (org.freedesktop.secrets) is active; agy prefers "
                 "the keyring over the token file unless AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set."
+            )
+        elif ss_state == "unknown":
+            state["keyringWarning"] = (
+                "Linux D-Bus session bus is present, but org.freedesktop.secrets could not be "
+                "verified; set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 if a keyring daemon is installed."
             )
         return state
 
@@ -1072,7 +1180,7 @@ class AgyManager:
         if existing is not None and existing.deleting:
             raise AgyError("Finish removing this agy account by slot number before saving it again")
         if from_scratch:
-            live_token, _ = self._read_live_login()
+            live_token, live_backend = self._read_live_login()
             live = token_email(live_token)
             if live is None and _same(_identity_email(_parse_login(live_token)), email):
                 raise AgyError(
@@ -1086,7 +1194,7 @@ class AgyManager:
                 self._switch_process_warnings(wait_idle=True)
                 # Publish live first. If the slot update fails, the new login
                 # is still live and the next add or switch can save it.
-                self._publish_live(token, project, expected=live_token)
+                self._publish_live(token, project, expected=live_token, backend=live_backend)
         if existing is not None:
             if from_scratch:
                 self._store_slot(existing.storage_number, token, project, from_scratch=True)
@@ -1288,7 +1396,7 @@ class AgyManager:
                 else self.resolve(identifier, accounts)
             )
             warnings = [*keyring_warnings, *self._switch_process_warnings(wait_idle=wait_idle)]
-            live_token, _ = self._read_live_login()
+            live_token, live_backend = self._read_live_login()
             live = token_email(live_token)
             if live_token is not None and live is None:
                 raise AgyError(
@@ -1317,7 +1425,7 @@ class AgyManager:
             previous = self._read_selection()
             try:
                 self._write_selection(self._selection(target))
-                self._publish_live(token, project, expected=live_token)
+                self._publish_live(token, project, expected=live_token, backend=live_backend)
             except (AgyError, OSError):
                 # A normal publication failure happens before replacement.
                 # Leave intent recorded on Ctrl-C, when it may have committed.
@@ -1332,8 +1440,17 @@ class AgyManager:
             self.live_project_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(self.live_project_path, project)
 
-    def _publish_live(self, token: bytes, project: bytes | None, *, expected: bytes | None) -> None:
-        use_keychain = self._uses_macos_keychain()
+    def _publish_live(
+        self,
+        token: bytes,
+        project: bytes | None,
+        *,
+        expected: bytes | None,
+        backend: str | None = None,
+    ) -> None:
+        if backend is None:
+            _, backend = self._read_live_login()
+        use_keychain = backend == "keychain" and self._uses_macos_keychain()
         if use_keychain and _is_ssh_session():
             try:
                 macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
@@ -1376,8 +1493,6 @@ class AgyManager:
         self, token: bytes, project: bytes | None, *, expected: bytes | None
     ) -> None:
         encoded = _encode_macos_keychain_token(token)
-        expected_email = token_email(expected)
-        target_email = token_email(token)
         stale_file = _read(self.live_token_path)
         previous_project = _read(self.live_project_path)
         changed_project = False
@@ -1392,10 +1507,10 @@ class AgyManager:
             if current != expected:
                 raise AgyError("The live agy login changed during publication; retry")
             try:
-                macos_keychain.set_password(KEYRING_SERVICE, KEYRING_ACCOUNT, encoded)
+                macos_keychain.set_password_stdin_only(KEYRING_SERVICE, KEYRING_ACCOUNT, encoded)
             except macos_keychain.KEYCHAIN_ERRORS as exc:
                 raise AgyError(
-                    "Could not write the agy login to macOS Keychain (locked or unavailable)"
+                    "Could not write the agy login to macOS Keychain (locked, unavailable, or oversized)"
                 ) from exc
         except (AgyError, OSError, KeyboardInterrupt) as exc:
             if isinstance(exc, KeyboardInterrupt) and project != previous_project:
@@ -1412,16 +1527,21 @@ class AgyManager:
                         "Could not restore the previous agy project cache after a failed switch"
                     ) from e
             raise
-        # Mirror agy's purgeTokenStorage(file) after a Keychain write so a stale
-        # plaintext file cannot diverge, without deleting an unrelated account's file.
-        if stale_file is not None:
-            file_email = token_email(stale_file)
-            if (
-                file_email is None
-                or _same(file_email, expected_email)
-                or _same(file_email, target_email)
-            ) and _read(self.live_token_path) == stale_file:
+        # Mirror agy's purgeTokenStorage(file) after a Keychain write without
+        # ever discarding an unreadable file, an unsaved account, or a distinct
+        # credential copy that has not yet been preserved in its owning slot.
+        if stale_file is not None and _read(self.live_token_path) == stale_file:
+            if stale_file == expected or stale_file == token:
                 self.live_token_path.unlink(missing_ok=True)
+            else:
+                file_email = token_email(stale_file)
+                owner = self._by_email(self.accounts(), file_email) if file_email is not None else None
+                if owner is not None:
+                    slot_bytes = _read(self._slot_dir(owner.storage_number) / TOKEN_NAME)
+                    if stale_file != slot_bytes:
+                        self._rescue_displaced(owner, stale_file)
+                    if _read(self.live_token_path) == stale_file:
+                        self.live_token_path.unlink(missing_ok=True)
 
     def login(
         self, alias: str | None = None, *, allow_keyring: bool = False
@@ -1518,6 +1638,63 @@ class AgyManager:
                     _logger.warning("Could not cache the agy quota reading")
             return account, email, rows
 
+    def cancel_quota(self) -> None:
+        """Terminate any in-flight ``agy -p /quota`` subprocess on shutdown."""
+        with self._quota_proc_lock:
+            proc = self._active_quota_proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _run_quota_subprocess(self, agy: str, cwd: str) -> subprocess.CompletedProcess[str]:
+        cmd = [agy, "-p", "/quota"]
+        env = {**os.environ, "NO_COLOR": "1"}
+        if subprocess.run is not _REAL_SUBPROCESS_RUN:
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=QUOTA_TIMEOUT_S,
+            )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        with self._quota_proc_lock:
+            self._active_quota_proc = proc
+        try:
+            stdout, stderr = proc.communicate(timeout=QUOTA_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise
+        finally:
+            with self._quota_proc_lock:
+                if self._active_quota_proc is proc:
+                    self._active_quota_proc = None
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
     def _usage_locked(self) -> tuple[AgyAccount | None, str, list[QuotaRow]]:
         email = self.live_email()
         if email is None:
@@ -1526,15 +1703,7 @@ class AgyManager:
         agy = self.agy_bin()
         with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
             try:
-                result = subprocess.run(
-                    [agy, "-p", "/quota"],
-                    cwd=cwd,
-                    env={**os.environ, "NO_COLOR": "1"},
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=QUOTA_TIMEOUT_S,
-                )
+                result = self._run_quota_subprocess(agy, cwd)
             except subprocess.TimeoutExpired as e:
                 raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
             except OSError as e:

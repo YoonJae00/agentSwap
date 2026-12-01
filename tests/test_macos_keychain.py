@@ -175,6 +175,33 @@ def test_delete_password_raises_on_other_nonzero():
             macos_keychain.delete_password("svc", "acct")
 
 
+def test_set_password_stdin_only_uses_w_on_stdin_and_refuses_overflow():
+    payload = '{"token":{"access_token":"' + ("a" * 2400) + '","refresh_token":"rt"}}'
+    # > 2KB would overflow hex -X stdin, but fits comfortably with -w on stdin.
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.return_value = _completed(0)
+        macos_keychain.set_password_stdin_only("gemini", "antigravity", payload)
+        args = run.call_args.args[0]
+        assert args == ["/usr/bin/security", "-i"]
+        assert payload not in args
+        stdin = run.call_args.kwargs["input"]
+        assert stdin.startswith('add-generic-password -U -a "antigravity" -s "gemini" -w "')
+        assert '-X ' not in stdin
+
+    # Oversized payload refuses rather than leaking onto argv.
+    huge = "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        with pytest.raises(macos_keychain.KeychainError, match="stdin"):
+            macos_keychain.set_password_stdin_only("gemini", "antigravity", huge)
+        run.assert_not_called()
+
+    # Multiline/non-printable payload is also refused by stdin-only -w.
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        with pytest.raises(macos_keychain.KeychainError):
+            macos_keychain.set_password_stdin_only("gemini", "antigravity", "line1\nline2")
+        run.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # timeouts — a wedged Keychain must surface as KeychainError, never a hang
 # ---------------------------------------------------------------------------

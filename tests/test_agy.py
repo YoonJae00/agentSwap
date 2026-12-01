@@ -1053,7 +1053,7 @@ def test_reconcile_rescues_newer_displaced_token_and_restores_selection(manager,
 
 def test_reconcile_archives_unordered_token_and_keeps_newer_backup(manager, temp_home):
     _two_accounts(manager, temp_home)
-    fresh = _token("b@example.com", "B-fresh", "2026-12-06T00:00:00Z")
+    fresh = _token("b@example.com", "B-fresh", "2026-12-06T00:00:00Z", refresh="B1")
     manager.live_token_path.write_bytes(fresh)
     manager.switch("1")
     stale = _token("b@example.com", "B-stale", "2026-12-05T00:00:00Z")
@@ -1253,7 +1253,7 @@ def test_macos_keychain_publish_failure_rolls_back_project_and_preserves_foreign
 
     # Keychain write error rolls back project cache and selection.
     with patch.object(
-        agy_module.macos_keychain, "set_password", side_effect=KeychainError("denied")
+        agy_module.macos_keychain, "set_password_stdin_only", side_effect=KeychainError("denied")
     ):
         with pytest.raises(AgyError, match="macOS Keychain"):
             manager.switch("1")
@@ -1527,3 +1527,228 @@ def test_auto_loop_runs_agy_independently_of_claude_sleep_and_stops_cleanly(
     events = [json.loads(line) for line in out.splitlines() if line.strip()]
     assert any(e.get("event") == "agy-auto" and e.get("status") == "switched" for e in events)
     assert manager.status()["number"] == 1
+
+
+# -- 2nd review: must-fix 1, should-fix 5, nit 3 ----------------------------
+
+
+def test_macos_keychain_switch_preserves_distinct_same_account_and_unreadable_files(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    """Must-fix: never unlink a live file with a different refresh token or unreadable bytes."""
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
+    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    manager.add()
+    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    manager.add()
+
+    # Case 1: File holds a DIFFERENT grant (new refresh token) for the SAME email as outgoing B.
+    # It is the ONLY copy of that refresh token — switch must rescue it before unlinking!
+    only_copy = _token("b@example.com", "B-FILE-ONLY", "2026-12-05T00:00:00Z", refresh="B-UNIQUE-RT")
+    manager.live_token_path.parent.mkdir(parents=True, exist_ok=True)
+    manager.live_token_path.write_bytes(only_copy)
+
+    assert manager.switch("1")["changed"]
+    assert not manager.live_token_path.exists()
+    slot_b = manager.backup_dir / "slots" / "2"
+    # Slot B was updated with only_copy AND old B1 was preserved in recovered/.
+    assert (slot_b / agy_module.TOKEN_NAME).read_bytes() == only_copy
+    recovered_b = [p.read_bytes() for p in (slot_b / "recovered").glob("*.json")]
+    assert tok_b in recovered_b
+
+    # Case 2: Unreadable/malformed file on disk must NEVER be unlinked on Keychain switch.
+    corrupt = b"not-valid-json-keep-me"
+    manager.live_token_path.write_bytes(corrupt)
+    assert manager.switch("2")["changed"]
+    assert manager.live_token_path.read_bytes() == corrupt
+
+
+def test_macos_publishes_to_same_backend_as_read_and_honors_timeout_marker(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    """Should-fix 1: if read came from file (no Keychain item or fresh timeout marker),
+    publish back to file without creating a new Keychain item."""
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+
+    # Case A: Keychain empty, file holds live login -> switch stays in file backend.
+    _sign_in(temp_home, "a@example.com", "A1")
+    manager.add()
+    _sign_in(temp_home, "b@example.com", "B1")
+    manager.add()
+    assert manager.status()["storageBackend"] == "file"
+    assert manager.switch("1")["changed"]
+    assert block_real_keychain.get_password("gemini", "antigravity") is None
+    assert token_email(_live(temp_home)) == "a@example.com"
+
+    # Case B: Keychain has an item, but fresh <1h timeout marker exists -> file mode wins.
+    block_real_keychain.set_password("gemini", "antigravity", _token("b@example.com", "B1").decode())
+    marker = paths.get_agy_cli_dir(temp_home) / "cache" / "antigravity-keyring-unavailable"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("2026-12-01T00:00:00Z")
+    st = manager.status()
+    assert st["storageBackend"] == "file" and st["email"] == "a@example.com"
+    assert manager.switch("2")["changed"]
+    assert token_email(_live(temp_home)) == "b@example.com"
+
+
+def test_different_refresh_token_with_later_expiry_still_archives_previous_backup(
+    manager, temp_home
+):
+    """Should-fix 2: if refresh_token differs, even a strictly later expiry must archive
+    the old slot backup (both in _rescue_displaced and _save_outgoing)."""
+    _two_accounts(manager, temp_home)
+    slot_a = manager.backup_dir / "slots" / "1"
+    slot_b = manager.backup_dir / "slots" / "2"
+    old_a = (slot_a / agy_module.TOKEN_NAME).read_bytes()
+    old_b = (slot_b / agy_module.TOKEN_NAME).read_bytes()
+
+    # Path 1: _rescue_displaced (same account live, later expiry, DIFFERENT refresh token).
+    manager.switch("1")
+    newer_diff_rt = _token("a@example.com", "A2", "2026-12-05T00:00:00Z", refresh="A-NEW-RT")
+    manager.live_token_path.write_bytes(newer_diff_rt)
+    manager.reconcile()
+    assert (slot_a / agy_module.TOKEN_NAME).read_bytes() == newer_diff_rt
+    assert any(p.read_bytes() == old_a for p in (slot_a / "recovered").glob("*.json"))
+
+    # Path 2: _save_outgoing (switch away from B when B has later expiry and DIFFERENT refresh token).
+    manager.switch("2")
+    newer_b_diff_rt = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B-NEW-RT")
+    manager.live_token_path.write_bytes(newer_b_diff_rt)
+    manager.switch("1")
+    assert (slot_b / agy_module.TOKEN_NAME).read_bytes() == newer_b_diff_rt
+    assert any(p.read_bytes() == old_b for p in (slot_b / "recovered").glob("*.json"))
+
+
+def test_agy_autoswitch_run_loop_survives_reload_and_emit_errors(manager, temp_home):
+    """Should-fix 4: exceptions in _maybe_reload_settings or emit must not kill run_loop."""
+    _two_accounts(manager, temp_home)
+    root = manager.backup_dir.parent
+    active = manager.resolve("2")
+    exhausted = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 0, None)]
+    with manager._locked():
+        manager._record_quota(active, exhausted)
+
+    engine = AgyAutoSwitch(
+        manager,
+        AgyAutoSwitchSettings(enabled=True),
+        dry_run=True,
+        clock=lambda: 1000.0,
+        backup_root=root,
+    )
+    stop = Event()
+    emitted = []
+    reload_calls = [0]
+
+    def flaky_reload():
+        reload_calls[0] += 1
+        if reload_calls[0] == 1:
+            raise OSError("transient settings read failure")
+
+    def flaky_emit(ev):
+        emitted.append(ev)
+        if len(emitted) == 1:
+            raise BrokenPipeError("stdout closed")
+        stop.set()
+
+    with patch.object(engine, "_maybe_reload_settings", side_effect=flaky_reload):
+        engine.run_loop(stop, flaky_emit, poll_interval=0.05)
+
+    # First tick hit reload error -> emitted error event (which raised BrokenPipeError),
+    # loop stayed alive and emitted the second tick's dry-run switch event!
+    assert len(emitted) >= 2
+    assert emitted[0].status == "error"
+    assert emitted[1].status == "dry-run"
+
+
+@pytest.mark.no_keychain_fake
+def test_linux_secret_service_checks_activatable_names_warns_on_probe_failure_and_caches(
+    temp_home, monkeypatch, caplog
+):
+    """Should-fix 5 + Nit 1: detect ListActivatableNames, warn on probe error, cache per manager."""
+    monkeypatch.setattr(agy_module.sys, "platform", "linux")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    for var in ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION", "WSL_DISTRO_NAME", "WSL_INTEROP"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setattr(agy_module, "_is_container_or_wsl", lambda: False)
+    monkeypatch.setattr(agy_module.shutil, "which", lambda name: "/usr/bin/busctl" if name == "busctl" else None)
+
+    # 1. NameHasOwner returns false, but ListActivatableNames includes org.freedesktop.secrets -> active!
+    def activatable_probe(cmd, **kwargs):
+        if "NameHasOwner" in cmd:
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "b false\n", "")
+        if "ListActivatableNames" in cmd:
+            return agy_module.subprocess.CompletedProcess(
+                cmd, 0, 'as 2 "org.freedesktop.DBus" "org.freedesktop.secrets"\n', ""
+            )
+        raise AssertionError(cmd)
+
+    with patch.object(agy_module.spawn, "run", side_effect=activatable_probe):
+        assert agy_module._linux_secret_service_state() == "active"
+
+    # 2. Probe failure returns "unknown" and emits warning in status/switch instead of silently ignoring.
+    with patch.object(agy_module.spawn, "run", side_effect=OSError("busctl failed")):
+        assert agy_module._linux_secret_service_state() == "unknown"
+
+    calls = [0]
+
+    def counting_state():
+        calls[0] += 1
+        return "unknown"
+
+    mgr = AgyManager(home=temp_home, process_finder=lambda: [], secret_service_state=counting_state)
+    _sign_in(temp_home, "a@example.com", "A1")
+    with caplog.at_level("WARNING", logger="claude-swap"):
+        st1 = mgr.status()
+        st2 = mgr.status()
+    assert "keyringWarning" in st1 and "could not be verified" in st1["keyringWarning"]
+    assert st2["keyringWarning"] == st1["keyringWarning"]
+    # Cached: second call did not re-run the probe.
+    assert calls[0] == 1
+
+
+def test_prune_recovered_logs_warning_without_leaking_secrets(manager, temp_home, caplog):
+    """Nit 2: pruning old recovered/ entries emits a warning log with no secrets/emails."""
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    with caplog.at_level("WARNING", logger="claude-swap"):
+        for idx in range(7):
+            same_exp = _token("a@example.com", f"PRUNE{idx}", "2026-12-01T00:00:00Z", refresh="A1")
+            manager.live_token_path.write_bytes(same_exp)
+            manager.reconcile()
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("Pruned" in m and "slot 1" in m for m in msgs)
+    joined = "\n".join(msgs)
+    assert "PRUNE" not in joined and "a@example.com" not in joined
+
+
+@posix_only
+def test_cancel_quota_terminates_running_agy_subprocess(temp_home, tmp_path):
+    """Nit 3: cancelling quota terminates an in-flight agy -p /quota child instead of orphaning it."""
+    started = tmp_path / "started"
+    agy = _fake_agy(
+        tmp_path,
+        f"""
+        import pathlib, time
+        pathlib.Path({str(started)!r}).write_text("up")
+        time.sleep(30)
+        """,
+    )
+    mgr = AgyManager(home=temp_home, agy_bin=agy, process_finder=lambda: [])
+    _sign_in(temp_home, "a@example.com", "A1")
+    mgr.add()
+
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(mgr.usage)
+        deadline = agy_module.time.monotonic() + 5.0
+        while not started.exists() and agy_module.time.monotonic() < deadline:
+            agy_module.time.sleep(0.02)
+        assert started.exists()
+        mgr.cancel_quota()
+        with pytest.raises(AgyError):
+            fut.result(timeout=5.0)

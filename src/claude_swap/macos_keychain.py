@@ -215,6 +215,44 @@ def set_password(service: str, account: str, password: str) -> None:
         )
 
 
+def set_password_stdin_only(service: str, account: str, password: str) -> None:
+    """Create or update a generic-password item via ``security -i`` stdin only.
+
+    Writes ``-w`` (printable single-line ASCII) rather than hex ``-X`` so larger
+    JSON tokens fit within ``security -i``'s 4096-byte stdin buffer, and refuses
+    rather than falling back to process argv (which exposes secrets to ``ps``).
+    """
+    if not password or any(ord(ch) < 32 or ord(ch) >= 127 for ch in password):
+        raise KeychainError(
+            "Secret must be single-line printable ASCII for stdin-only Keychain write"
+        )
+    command = (
+        f"add-generic-password -U -a {_quote(account)} -s {_quote(service)} "
+        f"-w {_quote(password)}\n"
+    )
+    if len(command.encode("utf-8")) > SECURITY_STDIN_LINE_LIMIT:
+        raise KeychainError(
+            "Secret exceeds security -i stdin line limit; refusing argv fallback"
+        )
+    try:
+        result = spawn.run(
+            [_SECURITY, "-i"],
+            input=command,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise KeychainTimeout(
+            f"security add-generic-password timed out after {_TIMEOUT}s"
+        ) from e
+    if result.returncode != 0:
+        raise KeychainError(
+            f"security add-generic-password failed (rc={result.returncode}): "
+            f"{result.stderr.strip()}"
+        )
+
+
 def delete_password(service: str, account: str) -> None:
     """Delete a generic-password item. rc 44 (already absent) counts as success.
 

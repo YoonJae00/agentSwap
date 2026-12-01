@@ -8,6 +8,7 @@ and target identities and the agy process state under the normal locks.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -26,6 +27,8 @@ from claude_swap.settings import (
     load_agy_autoswitch_settings,
     settings_stamp,
 )
+
+_logger = logging.getLogger("claude-swap")
 
 
 @dataclass(frozen=True)
@@ -89,7 +92,11 @@ class AgyAutoSwitch:
             self._last_event = None
 
     def tick(self) -> AgyAutoEvent | None:
-        self._maybe_reload_settings()
+        try:
+            self._maybe_reload_settings()
+        except Exception:
+            event = AgyAutoEvent("error", "could not reload agy auto-switch settings")
+            return self._dedupe_event(event)
         if not self.settings.enabled:
             return None
         try:
@@ -100,6 +107,9 @@ class AgyAutoSwitch:
             event = AgyAutoEvent("error", str(exc))
         except Exception:
             event = AgyAutoEvent("error", "could not evaluate agy auto-switch")
+        return self._dedupe_event(event)
+
+    def _dedupe_event(self, event: AgyAutoEvent | None) -> AgyAutoEvent | None:
         repeated = (
             event is not None and self._last_event is not None
             and event._fields() == self._last_event._fields()
@@ -117,10 +127,25 @@ class AgyAutoSwitch:
         """Tick independently of Claude's loop until ``stop_event`` is set."""
         cadence = max(poll_interval, 0.05)
         while not stop_event.is_set():
-            event = self.tick()
+            try:
+                event = self.tick()
+            except Exception:
+                event = self._dedupe_event(
+                    AgyAutoEvent("error", "could not evaluate agy auto-switch")
+                )
             if event is not None and not stop_event.is_set():
-                emit(event)
-            delay = min(cadence, self.settings.interval_seconds) if self.settings.enabled else cadence
+                try:
+                    emit(event)
+                except Exception:
+                    _logger.warning("Could not emit agy auto-switch event; continuing loop")
+            try:
+                delay = (
+                    min(cadence, self.settings.interval_seconds)
+                    if self.settings.enabled
+                    else cadence
+                )
+            except Exception:
+                delay = cadence
             stop_event.wait(delay)
 
     def _threshold(self, account: AgyAccount, row: QuotaRow) -> float:

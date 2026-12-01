@@ -1254,8 +1254,9 @@ Defaults live in settings.json in the backup root; flags override them.
         from claude_swap.agy_autoswitch import AgyAutoSwitch
 
         agy_stop = threading.Event()
+        agy_manager = AgyManager(backup_dir=switcher.backup_dir / "agy", home=Path.home())
         agy_engine = AgyAutoSwitch(
-            AgyManager(backup_dir=switcher.backup_dir / "agy", home=Path.home()),
+            agy_manager,
             agy_settings,
             dry_run=args.dry_run,
             backup_root=switcher.backup_dir,
@@ -1264,6 +1265,7 @@ Defaults live in settings.json in the backup root; flags override them.
         # Loop mode: SIGTERM (systemd stop) exits both loops cleanly.
         def _handle_sigterm(*_) -> None:
             agy_stop.set()
+            agy_manager.cancel_quota()
             engine.stop()
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -1291,6 +1293,7 @@ Defaults live in settings.json in the backup root; flags override them.
             exit_code = engine.run_loop()
         finally:
             agy_stop.set()
+            agy_manager.cancel_quota()
             agy_thread.join(timeout=5.0)
         sys.exit(exit_code)
     except ClaudeSwitchError as e:
