@@ -17,9 +17,12 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import agy as agy_module, cli, paths
-from claude_swap.agy import AgyError, AgyManager, parse_quota, token_email
+from claude_swap.agy import AgyError, AgyManager, QuotaRow, parse_quota, token_email
+from claude_swap.agy_autoswitch import AgyAutoSwitch
+from claude_swap.autoswitch import TickOutcome
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
+from claude_swap.settings import AgyAutoSwitchSettings, set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake agy is a POSIX script")
@@ -404,7 +407,7 @@ def test_agy_add_preserves_legacy_claude_slots_and_list_json(
     live_before = config.read_bytes(), creds.read_bytes()
     if interrupted:
         root.mkdir(parents=True)
-        (root / "sequence.json").write_text("partial copy")
+        (root / "cache").mkdir()
         paths.migration_flag_for(root).touch()
 
     _sign_in(temp_home, "agy@example.com", "AGY")
@@ -858,8 +861,9 @@ def test_remove_reports_failure_and_keeps_slot_addressable(manager, temp_home, m
         patcher.setattr(agy_module.shutil, "rmtree", fail_remove)
         with pytest.raises(AgyError, match="remove.*slot"):
             manager.remove("2")
-    assert manager.resolve("2").email == "b@example.com"
+    assert manager.removal_account("2").email == "b@example.com"
     assert token.read_bytes() == _token("b@example.com", "B1")
+    assert [row["number"] for row in manager.rows()] == [1]
     assert manager.remove("2").number == 2
     assert not slot.exists()
 
@@ -867,10 +871,159 @@ def test_remove_reports_failure_and_keeps_slot_addressable(manager, temp_home, m
 def test_remove_can_retry_after_index_write_fails(manager, temp_home):
     _two_accounts(manager, temp_home)
     slot = manager.backup_dir / "slots" / "2"
-    with patch.object(manager, "_save_accounts", side_effect=OSError("index write failed")):
+    save = manager._save_accounts
+
+    def fail_final_save(accounts):
+        if len(accounts) == 1:
+            raise OSError("index write failed")
+        save(accounts)
+
+    with patch.object(manager, "_save_accounts", side_effect=fail_final_save):
         with pytest.raises(OSError):
             manager.remove("2")
     assert not slot.exists()
-    assert manager.resolve("2").email == "b@example.com"
+    assert [row["number"] for row in manager.rows()] == [1]
+    assert manager.next_account().number == 1
     assert manager.remove("2").number == 2
     assert [account.number for account in manager.accounts()] == [1]
+
+
+def test_move_swaps_and_relocates_accounts_without_touching_live_login(
+    manager, temp_home, capsys,
+):
+    _two_accounts(manager, temp_home)
+    before = _live(temp_home)
+    quota = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 77, None)]
+    with patch.object(manager, "_usage_locked", return_value=(manager.resolve("2"), "fake", quota)):
+        assert manager.usage()[2] == quota
+    with patch.object(agy_module, "find_agy_processes", return_value=[123]) as processes:
+        assert _run_cli(["agy", "move", "work", "2"], capsys)[0] == 0
+        processes.assert_not_called()
+    assert [(row["number"], row["active"]) for row in manager.rows()] == [(1, True), (2, False)]
+    assert manager.cached_quota(manager.resolve("1")) == quota
+    assert manager.cached_quota(manager.resolve("work")) == []
+    manager.move("work", 5)
+    assert manager.resolve("work").number == 5
+    assert _live(temp_home) == before
+    manager.switch("5")
+    assert _live(temp_home) == _token("a@example.com", "A1")
+    manager.switch("1")
+    assert _live(temp_home) == before
+
+
+def test_move_index_write_failure_preserves_both_tokens(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    before = manager.accounts_path.read_bytes()
+    with patch.object(manager, "_save_accounts", side_effect=OSError("write failed")):
+        with pytest.raises(OSError):
+            manager.move("work", 2)
+    assert manager.accounts_path.read_bytes() == before
+    manager.switch("work")
+    assert _live(temp_home) == _token("a@example.com", "A1")
+    manager.switch("2")
+    assert _live(temp_home) == _token("b@example.com", "B1")
+
+
+def test_agy_auto_waits_at_exhaustion_and_retries_from_cache(manager, temp_home, monkeypatch):
+    _two_accounts(manager, temp_home)
+    active = manager.resolve("2")
+    rows = parse_quota("Gemini Models\tFive Hour Limit Remaining\t0%\t2099-01-01T00:00:00Z")
+    monkeypatch.setattr(manager, "_process_finder", lambda: [123])
+    with patch.object(manager, "_usage_locked", return_value=(active, active.email, rows)) as quota:
+        engine = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True))
+        event = engine.tick()
+        assert event.status == "pending"
+        assert event.exhausted
+        assert "Warning:" in event.human()
+        assert engine.tick() is None
+        assert manager.status()["number"] == 2
+        monkeypatch.setattr(manager, "_process_finder", lambda: [])
+        assert engine.tick().status == "switched"
+        assert manager.status()["number"] == 1
+        assert quota.call_count == 1
+
+
+def test_agy_auto_respects_weekly_lines_priority_disable_and_cached_resets(
+    manager, temp_home,
+):
+    _two_accounts(manager, temp_home)
+    _sign_in(temp_home, "c@example.com", "C1")
+    manager.add()
+    active = manager.resolve("3")
+    a = manager.resolve("1")
+    b = manager.resolve("2")
+    settings = AgyAutoSwitchSettings(enabled=True, threshold=90, weekly_threshold=95)
+    five_hour = QuotaRow("Gemini Models", "Five Hour Limit Remaining", 25, None)
+    weekly = QuotaRow("Gemini Models", "Weekly Limit Remaining", 4, "2027-01-01T00:00:00Z")
+    now = 1798000000.0
+    with manager._locked():
+        manager._record_quota(a, [weekly])
+        manager._record_quota(b, [five_hour])
+    manager.set_auto_policy("1", threshold=None, priority="20", disabled=None)
+    manager.set_auto_policy("2", threshold=None, priority="10", disabled=True)
+    engine = AgyAutoSwitch(manager, settings, clock=lambda: now)
+    with patch.object(manager, "_usage_locked", return_value=(active, active.email, [weekly])) as quota:
+        assert engine.tick().status == "blocked"
+        assert manager.status()["number"] == 3
+        manager.set_auto_policy("2", threshold=None, priority=None, disabled=False)
+        manager.move("1", 2)
+        # The candidate's weekly reset passes. Its last 96% reading no longer
+        # bars it, so its higher priority wins even after it moved to slot 2.
+        now = 1798800000.0
+        still_used = QuotaRow("Gemini Models", "Weekly Limit Remaining", 4, "2027-01-08T00:00:00Z")
+        quota.return_value = (active, active.email, [still_used])
+        assert engine.tick().target == 2
+        assert quota.call_count == 2
+    assert manager.status()["number"] == 2
+
+
+def test_agy_auto_failed_poll_is_throttled_across_instances(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    settings = AgyAutoSwitchSettings(enabled=True)
+    now = 1000.0
+    with patch.object(manager, "_usage_locked", side_effect=AgyError("quota failed")) as quota:
+        assert AgyAutoSwitch(manager, settings, clock=lambda: now).tick().status == "error"
+        now += 299
+        assert AgyAutoSwitch(manager, settings, clock=lambda: now).tick() is None
+        assert quota.call_count == 1
+        now += 1
+        assert AgyAutoSwitch(manager, settings, clock=lambda: now).tick().status == "error"
+        assert quota.call_count == 2
+
+
+def test_auto_cli_opt_in_and_dry_run(manager, temp_home, capsys):
+    class ClaudeEngine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def tick(self):
+            return TickOutcome.NO_ACTION
+
+    _two_accounts(manager, temp_home)
+    active = manager.resolve("2")
+    rows = [QuotaRow("Gemini Models", "Weekly Limit Remaining", 0, None)]
+    root = manager.backup_dir.parent
+    args = ["auto", "--once", "--json"]
+    with patch("claude_swap.autoswitch.AutoSwitchEngine", ClaudeEngine), \
+         patch.object(AgyManager, "_usage_locked", return_value=(active, active.email, rows)) as quota, \
+         patch.object(agy_module, "find_agy_processes", return_value=[]):
+        assert _run_cli(args, capsys)[0] == 2
+        quota.assert_not_called()
+        assert not manager._poll_path.exists()
+        set_setting(root, "agy.autoswitch.enabled", "true")
+        with manager._locked():
+            manager._record_quota(active, rows)
+        before = _live(temp_home)
+        code, out, _ = _run_cli([*args, "--dry-run"], capsys)
+        assert code == 0
+        assert json.loads(out)["status"] == "dry-run"
+        assert _live(temp_home) == before
+        quota.assert_not_called()
+        assert not manager._poll_path.exists()
+        code, out, _ = _run_cli(args, capsys)
+        assert code == 0
+        payload = json.loads(out)
+        assert (payload["event"], payload["status"], payload["target"]) == ("agy-auto", "switched", 1)
+        assert "@example.com" not in out
+        assert manager.status()["number"] == 1
+        quota.assert_called_once()

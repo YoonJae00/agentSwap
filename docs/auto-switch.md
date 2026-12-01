@@ -74,3 +74,16 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 ## Defaults
 
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](../README.md#configuration)).
+
+## agy 자동 전환
+
+`cswap config set agy.autoswitch.enabled true`로 켠 뒤 `cswap auto`를 시작합니다. 실행 시 설정을 읽으며, 기본값은 꺼짐입니다. Claude Code의 `autoswitch.*` 설정과 `cswap auto`의 임계치 플래그는 Claude Code 쪽에 적용됩니다.
+
+- Gemini 5시간 또는 주간 사용량이 임계치에 도달하면 전환을 시도합니다. `cswap config set agy.autoswitch.threshold 85`로 공통 임계치(기본 90%)를, `cswap config set agy.autoswitch.weeklyThreshold 95`로 주간 임계치를 설정합니다.
+- `cswap agy policy main --threshold 85 --priority 10`은 계정별 임계치와 우선순위를 설정합니다. 별도 주간 임계치가 있으면 계정별 임계치는 5시간 창에 적용됩니다. `--threshold default`로 계정별 임계치를 해제합니다. `--disable`은 자동 전환 및 대상 없는 `agy switch`의 후보에서 제외하고, `--enable`은 후보로 복귀시킵니다.
+- 현재 저장 계정만 `agy -p /quota`로 조회합니다. `agy.autoswitch.intervalSeconds`는 자동 조회 시도 간격이며 기본값과 최솟값은 300초입니다. 실패한 시도도 간격에 포함됩니다. 수동 `cswap agy usage`에서 성공한 조회도 캐시에 반영합니다.
+- 후보가 마지막 사용량 기준 임계치 이상이면 기록된 초기화 시각까지 건너뜁니다. 우선순위가 높은 계정부터 고려하며, 같은 순위에서는 가용한 사용량 기록이 있는 계정을 먼저 선택합니다. 우선순위와 캐시 상태가 같으면 현재 슬롯 다음 번호부터 오름차순으로 순환합니다.
+- agy가 실행 중이거나 프로세스 상태를 확인할 수 없으면 전환을 보류하고 다음 틱에 재시도합니다. 한도에 도달한 상태에서 전환이 막히면 경고를 표시합니다. 자동 전환에는 강제 옵션이 없습니다.
+- `--dry-run`의 agy 판단은 저장된 사용량만 사용합니다. `--once`는 두 제공자의 결과를 오류(1), 전환 또는 전환 예정(0), 보류(3), 작업 없음(2) 순으로 보고합니다.
+
+`cswap agy move <num|alias> <slot>`은 빈 슬롯으로 이동하거나 두 계정의 번호를 맞바꿉니다. 별칭, 정책, 저장 토큰, 사용량, 활성 표시가 계정을 따라가며 agy가 실행 중에도 사용할 수 있습니다. 번호를 이동한 보관본에는 이후에도 이동을 지원하는 버전의 `cswap agy`를 사용하세요.

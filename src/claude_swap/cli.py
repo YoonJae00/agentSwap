@@ -841,6 +841,18 @@ Examples:
     p_alias.add_argument("account", metavar="NUM|ALIAS|EMAIL")
     p_alias.add_argument("alias_name", nargs="?", metavar="NAME")
     p_alias.add_argument("--unset", action="store_true", help="Remove the alias")
+    p_move = sub.add_parser("move", help="Move an account to a slot, swapping if occupied")
+    p_move.add_argument("account", metavar="NUM|ALIAS|EMAIL")
+    p_move.add_argument("slot", type=int, metavar="SLOT")
+    p_policy = sub.add_parser("policy", help="Show or update an account's auto-switch policy")
+    p_policy.add_argument("account", metavar="NUM|ALIAS|EMAIL")
+    p_policy.add_argument(
+        "--threshold", help=f"Switch line ({ACCOUNT_THRESHOLD_MIN:g}–{ACCOUNT_THRESHOLD_MAX:g}) or 'default'",
+    )
+    p_policy.add_argument("--priority", help=f"Prefer higher tiers (0–{ACCOUNT_PRIORITY_MAX})")
+    enabled = p_policy.add_mutually_exclusive_group()
+    enabled.add_argument("--disable", dest="disabled", action="store_true", default=None)
+    enabled.add_argument("--enable", dest="disabled", action="store_false")
     p_usage = sub.add_parser("usage", help="Show the live account's Gemini quota (agy -p /quota)")
     p_usage.add_argument("--json", action="store_true", help="Output JSON with every row")
 
@@ -933,7 +945,7 @@ Examples:
             if args.yes:
                 account = manager.remove(args.account)
             else:
-                account = manager.resolve(args.account)
+                account = manager.removal_account(args.account)
                 if not sys.stdin.isatty():
                     raise AgyError("Pass --yes to remove without a prompt")
                 answer = input(f"Remove agy {account.label()}? [y/N] ").strip().lower()
@@ -948,6 +960,24 @@ Examples:
                 print(f"{accent('Set alias')} '{account.alias}' for agy Account {account.number}")
             else:
                 print(f"{accent('Removed alias')} for agy Account {account.number}")
+        elif action == "move":
+            source, swapped = manager.move(args.account, args.slot)
+            if swapped:
+                print(f"{accent('Swapped')} agy slots {source} and {args.slot}")
+            elif source == args.slot:
+                print(f"agy account is already in slot {source}")
+            else:
+                print(f"{accent('Moved')} agy slot {source} to {args.slot}")
+        elif action == "policy":
+            if all(value is None for value in (args.threshold, args.priority, args.disabled)):
+                account = manager.resolve(args.account)
+            else:
+                account = manager.set_auto_policy(
+                    args.account, threshold=args.threshold, priority=args.priority, disabled=args.disabled,
+                )
+            threshold = "default" if account.threshold is None else f"{account.threshold:g}%"
+            enabled_label = "disabled" if account.disabled else "enabled"
+            print(f"agy slot {account.number}: threshold {threshold}, priority {account.priority}, {enabled_label}")
         elif action == "usage":
             account, email, rows = manager.usage()
             if want_json:
@@ -1112,9 +1142,9 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     args = parser.parse_args(argv)
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, TickOutcome, pct_label
     from claude_swap.printer import accent, yellowed
-    from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.settings import load_agy_autoswitch_settings, load_settings, merged_with_cli
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -1138,15 +1168,39 @@ Defaults live in settings.json in the backup root; flags override them.
                 sys.exit(1)
 
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
+        emit = jsonl_emit if args.json else human_emit
         engine = AutoSwitchEngine(
             switcher,
             settings,
-            jsonl_emit if args.json else human_emit,
+            emit,
             dry_run=args.dry_run,
         )
+        agy_settings = load_agy_autoswitch_settings(switcher.backup_dir)
+        if agy_settings.enabled:
+            from claude_swap.agy import AgyManager
+            from claude_swap.agy_autoswitch import AgyAutoSwitch
+
+            agy_engine = AgyAutoSwitch(
+                AgyManager(backup_dir=switcher.backup_dir / "agy"),
+                agy_settings, dry_run=args.dry_run,
+            )
+
+            def agy_tick() -> TickOutcome:
+                event = agy_engine.tick()
+                if event is None:
+                    return TickOutcome.NO_ACTION
+                emit(event)
+                return event.outcome
 
         if args.once:
-            sys.exit(engine.tick().value)
+            outcome = engine.tick()
+            if agy_settings.enabled:
+                agy_outcome = agy_tick()
+                for result in (TickOutcome.ERROR, TickOutcome.SWITCHED, TickOutcome.BLOCKED):
+                    if result in (outcome, agy_outcome):
+                        outcome = result
+                        break
+            sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -1163,7 +1217,7 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        sys.exit(engine.run_loop())
+        sys.exit(engine.run_loop(after_tick=agy_tick) if agy_settings.enabled else engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))

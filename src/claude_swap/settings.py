@@ -2,13 +2,13 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
+``autoswitch``, ``agy``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
 be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 
 ``settings.local.json`` beside it is opt-in: once someone creates it, it
-overrides ``settings.json`` (a section present in both merges key by key, local
-wins; any other value is replaced) and takes every write, so a version-controlled
+overrides ``settings.json`` (sections merge key by key, including
+``agy.autoswitch``; local wins) and takes every write, so a version-controlled
 ``settings.json`` is left alone. ``settings_write_path`` names the file a write
 lands in.
 
@@ -30,9 +30,11 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from claude_swap.exceptions import ConfigError
 from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.poll_policy import AGY_QUOTA_INTERVAL_S
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -84,6 +86,16 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+
+
+@dataclass(frozen=True)
+class AgyAutoSwitchSettings:
+    """Opt-in policy for Gemini quota under `cswap auto`."""
+
+    enabled: bool = False
+    threshold: float = AutoSwitchSettings.threshold
+    weekly_threshold: float | None = None
+    interval_seconds: float = AGY_QUOTA_INTERVAL_S
 
 
 @dataclass(frozen=True)
@@ -146,6 +158,7 @@ class UsageSettings:
 
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
+    "agy.autoswitch": AgyAutoSwitchSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
@@ -221,6 +234,22 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "agy.autoswitch", "enabled", "enabled", "bool",
+            help="Allow cswap auto to switch saved agy accounts",
+        ),
+        SettingSpec(
+            "agy.autoswitch", "threshold", "threshold", "float", 40.0, 99.9,
+            help="Gemini 5h switch line (and weekly line when unset)",
+        ),
+        SettingSpec(
+            "agy.autoswitch", "weeklyThreshold", "weekly_threshold", "float", 50.0, 99.9,
+            help="Gemini weekly switch line (unset: threshold)",
+        ),
+        SettingSpec(
+            "agy.autoswitch", "intervalSeconds", "interval_seconds", "float",
+            AGY_QUOTA_INTERVAL_S, 86400.0, help="Minimum seconds between agy auto quota attempts",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -301,7 +330,7 @@ class UnrecognizedKey:
         if self.suggestion is None:
             hint = ""
         elif self.suggestion == self.dotted:
-            section, _, key = self.dotted.partition(".")
+            section, _, key = self.dotted.rpartition(".")
             hint = f"; it belongs inside {section!r} as {key!r}"
         else:
             hint = f"; did you mean {self.suggestion}?"
@@ -335,11 +364,18 @@ def settings_write_path(backup_root: Path) -> Path:
 
 
 def _overlay(base: dict, local: dict) -> dict:
-    """``base`` with ``local`` laid over it, one level under each section."""
+    """Merge section keys; agy has another level for its provider settings."""
     out = dict(base)
     for key, value in local.items():
         old = out.get(key)
-        out[key] = {**old, **value} if isinstance(value, dict) and isinstance(old, dict) else value
+        if isinstance(value, dict) and isinstance(old, dict):
+            merged = {**old, **value}
+            if key == "agy":
+                previous, override = old.get("autoswitch"), value.get("autoswitch")
+                if isinstance(previous, dict) and isinstance(override, dict):
+                    merged["autoswitch"] = {**previous, **override}
+            value = merged
+        out[key] = value
     return out
 
 
@@ -357,7 +393,10 @@ def parse_model_names(value: str | None) -> tuple[str, ...]:
     return tuple(seen.values())
 
 
-def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
+_AutoSettings = TypeVar("_AutoSettings", AutoSwitchSettings, AgyAutoSwitchSettings)
+
+
+def _clamped(settings: _AutoSettings, section: str = "autoswitch") -> _AutoSettings:
     """Clamp values into the SETTING_SPECS ranges; bad types → the default."""
 
     def num(value, default: float | None, lo: float, hi: float) -> float | None:
@@ -376,7 +415,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
 
     kwargs = {}
     for spec in SETTING_SPECS.values():
-        if spec.section != "autoswitch":
+        if spec.section != section:
             continue
         value = getattr(settings, spec.field)
         if spec.kind in ("float", "int"):
@@ -397,8 +436,10 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                     )
                     parsed = spec.default
                 kwargs[spec.field] = parsed
-            else:
+            elif section == "autoswitch" or isinstance(value, bool):
                 kwargs[spec.field] = bool(value)
+            else:
+                kwargs[spec.field] = spec.default
         elif spec.kind == "string":
             # A non-empty string keeps as-is; anything else reverts to default
             # (None) so a null/garbage settings.json value disables the filter.
@@ -411,7 +452,7 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
                 )
                 value = spec.default
             kwargs[spec.field] = value
-    return AutoSwitchSettings(**kwargs)
+    return dataclasses.replace(settings, **kwargs)
 
 
 def _read_raw(path: Path) -> dict:
@@ -446,19 +487,24 @@ def _nearest(name: str, valid: tuple[str, ...]) -> str | None:
     return by_lower[close[0]] if close else None
 
 
-def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
+def _unrecognized(raw: dict, prefix: str = "") -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        if name == "schemaVersion":
+        if name == "schemaVersion" and not prefix:
             continue
-        known = _SECTION_KEYS.get(name)
+        dotted = f"{prefix}{name}"
+        if dotted == "agy" and isinstance(value, dict):
+            found.extend(_unrecognized(value, "agy."))
+            continue
+        known = _SECTION_KEYS.get(dotted)
         if known is None:
             # A dotted setting name here is the spelling `cswap config`
             # prints, written as one flat key.
-            flat = name if name in SETTING_SPECS else None
+            flat = dotted if dotted in SETTING_SPECS else None
+            siblings = tuple(section for section in _SECTION_KEYS if section.startswith(prefix))
             found.append(
-                UnrecognizedKey(name, flat or _nearest(name, tuple(_SECTION_KEYS)))
+                UnrecognizedKey(dotted, flat or _nearest(dotted, siblings))
             )
         elif isinstance(value, dict):
             for key in value:
@@ -466,7 +512,7 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
                     near = _nearest(key, known)
                     found.append(
                         UnrecognizedKey(
-                            f"{name}.{key}", f"{name}.{near}" if near else None
+                            f"{dotted}.{key}", f"{dotted}.{near}" if near else None
                         )
                     )
     return found
@@ -506,6 +552,32 @@ def load_settings(backup_root: Path) -> AutoSwitchSettings:
     except TypeError:
         settings = AutoSwitchSettings()
     return _clamped(settings)
+
+
+def _section_parent(raw: dict, section: str, *, create: bool = False) -> tuple[dict, str]:
+    parent, _, name = section.rpartition(".")
+    if not parent:
+        return raw, name
+    value = raw.get(parent)
+    if not isinstance(value, dict):
+        value = {}
+        if create:
+            raw[parent] = value
+    return value, name
+
+
+def load_agy_autoswitch_settings(backup_root: Path) -> AgyAutoSwitchSettings:
+    raw = _read_raw(settings_path(backup_root))
+    parent, key = _section_parent(raw, "agy.autoswitch")
+    section = parent.get(key)
+    if not isinstance(section, dict):
+        return AgyAutoSwitchSettings()
+    fields = {
+        spec.field: section[spec.json_key]
+        for spec in SETTING_SPECS.values()
+        if spec.section == "agy.autoswitch" and spec.json_key in section
+    }
+    return _clamped(AgyAutoSwitchSettings(**fields), "agy.autoswitch")
 
 
 def load_ui_settings(backup_root: Path) -> UiSettings:
@@ -725,11 +797,12 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
     path = settings_write_path(backup_root)
     raw = _read_raw_for_write(path)
     raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
-    section = raw.get(spec.section)
+    parent, key = _section_parent(raw, spec.section, create=True)
+    section = parent.get(key)
     if not isinstance(section, dict):
         section = {}
     section[spec.json_key] = value
-    raw[spec.section] = section
+    parent[key] = section
     atomic_write_json(path, raw)
     return value
 
@@ -739,13 +812,16 @@ def unset_setting(backup_root: Path, dotted_key: str) -> bool:
     spec = setting_spec(dotted_key)
     path = settings_write_path(backup_root)
     raw = _read_raw_for_write(path)
-    section = raw.get(spec.section)
+    parent, key = _section_parent(raw, spec.section)
+    section = parent.get(key)
     if not isinstance(section, dict) or spec.json_key not in section:
         return False
     raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
     del section[spec.json_key]
     if not section:
-        del raw[spec.section]
+        del parent[key]
+        if parent is not raw and not parent:
+            del raw[spec.section.rpartition(".")[0]]
     atomic_write_json(path, raw)
     return True
 
@@ -761,6 +837,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     raw = _read_raw(settings_path(backup_root))
     loaded = {
         "autoswitch": load_settings(backup_root),
+        "agy.autoswitch": load_agy_autoswitch_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
@@ -768,7 +845,8 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     }
     rows = []
     for spec in SETTING_SPECS.values():
-        section = raw.get(spec.section)
+        parent, key = _section_parent(raw, spec.section)
+        section = parent.get(key)
         is_set = isinstance(section, dict) and spec.json_key in section
         rows.append((spec, getattr(loaded[spec.section], spec.field), is_set))
     return rows

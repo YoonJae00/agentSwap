@@ -252,9 +252,11 @@ cswap agy status [--json]
 cswap agy switch [num|alias|email] [--force]   # 대상 없이 쓰면 다음 계정으로
 cswap agy usage [--json]     # 현재 계정의 Gemini 5시간·주간 사용량 (agy -p /quota)
 cswap agy alias <num> <name> | --unset
+cswap agy move <num|alias> <slot>  # 예: cswap agy move main 2 (차 있으면 맞바꿈)
 cswap agy remove <num> [-y]
 ```
 
+- 자동 전환은 기본으로 꺼져 있습니다. `cswap config set agy.autoswitch.enabled true`를 실행한 뒤 `cswap auto`를 시작하세요. 같은 우선순위·캐시 상태에서는 슬롯 번호 순으로 순환합니다. [임계치, 대기 상태, 슬롯 이동 규칙](docs/auto-switch.md#agy-자동-전환)
 - 전환하는 동안 `agy`와 Paseo 같은 외부 에이전트는 멈춘 상태로 유지하고, 전환이 끝나면 다시 시작하세요. 실행 중이거나 확인할 수 없는 `agy`가 있으면 `--force`가 필요합니다.
 - 전환 직전 현재 로그인 파일을 그 계정의 보관본에 다시 저장하므로, agy가 갱신한 토큰을 잃지 않습니다. 저장되지 않은 계정의 로그인은 덮어쓰지 않습니다.
 - `agy logout`은 쓰지 마세요. 저장해 둔 토큰이 무효가 될 수 있습니다. 새 계정은 `cswap agy login`으로 추가합니다.

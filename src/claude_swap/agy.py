@@ -16,9 +16,11 @@ another slot already holds is not saved again: it was left by that account.
 
 Storage, under ``<backup root>/agy`` and separate from the Claude Code slots:
 
-- ``accounts.json``: the slots (number, email, alias, when added, slot identity).
-- ``slots/<num>/oauth-token`` and ``slots/<num>/default_project_id.txt``:
-  each slot's copies, 0600.
+- ``accounts.json``: the slot numbers, account identities, policy and storage
+  directory numbers. Moving accounts changes only this index.
+- ``slots/<storage number>/``: each account's token, project and cached quota.
+  Removal marks the index entry before deleting this directory so interrupted
+  removals are excluded from rotation and can be retried by number.
 - ``signin-*/``: the private scratch ``$HOME`` of a ``cswap agy login``.
   A completed login is retained here if it could not be saved.
 
@@ -44,6 +46,7 @@ stored, so a sign-in done with agy itself is reported as it is.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -51,9 +54,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -62,7 +66,11 @@ from claude_swap import paths, spawn
 from claude_swap.exceptions import ClaudeSwitchError, MigrationError
 from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
-from claude_swap.models import normalize_alias
+from claude_swap.models import (
+    normalize_account_priority,
+    normalize_account_threshold,
+    normalize_alias,
+)
 
 SCHEMA_VERSION = 1
 TOKEN_NAME = "oauth-token"
@@ -77,19 +85,33 @@ _PERCENT_RE = re.compile(r"^(\d+(?:\.\d+)?)%$")
 _EMAIL_RE = re.compile(r"[^@\s\x00-\x1f\x7f]+@[^@\s\x00-\x1f\x7f]+")
 _QUOTA_GROUPS = {"Gemini Models", "Claude and GPT models"}
 _QUOTA_LIMITS = {"Weekly Limit Remaining", "Five Hour Limit Remaining"}
+_logger = logging.getLogger("claude-swap")
 
 
 class AgyError(ClaudeSwitchError):
     """An agy account operation could not be done."""
 
 
+class AgyProcessesBusy(AgyError):
+    """agy is running or its process state could not be verified."""
+
+
+class AgyTargetUnavailable(AgyError):
+    """The target has unusable saved credentials."""
+
+
 @dataclass
 class AgyAccount:
     number: int
     email: str
+    storage_number: int
     alias: str | None = None
     added_at: str | None = None
     slot_id: str | None = None
+    deleting: bool = False
+    threshold: float | None = None
+    priority: int = 0
+    disabled: bool = False
 
     def label(self) -> str:
         return f"Account {self.number} ({self.email})"
@@ -116,6 +138,10 @@ class QuotaRow:
             "usedPercent": self.used_percent,
             "resetsAt": self.resets_at,
         }
+
+
+def rotation_order(account: AgyAccount, active: AgyAccount | None) -> tuple[bool, int]:
+    return active is not None and account.number <= active.number, account.number
 
 
 def _parse_login(data: bytes | None) -> dict:
@@ -357,7 +383,7 @@ class AgyManager:
         if sys.platform != "win32":
             os.chmod(path, 0o700)
 
-    def accounts(self) -> list[AgyAccount]:
+    def _index(self) -> list[AgyAccount]:
         try:
             raw = json.loads(self.accounts_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -367,18 +393,42 @@ class AgyManager:
         result = []
         for entry in raw.get("accounts", []) if isinstance(raw, dict) else []:
             try:
+                number = int(entry["number"])
+                storage = int(entry.get("storageNumber", number))
+                if min(number, storage) < 1:
+                    continue
                 result.append(
                     AgyAccount(
-                        number=int(entry["number"]),
+                        number=number,
                         email=str(entry["email"]),
+                        storage_number=storage,
                         alias=entry.get("alias"),
                         added_at=entry.get("addedAt"),
                         slot_id=entry.get("slotId"),
+                        deleting=entry.get("deleting") is True,
+                        threshold=self._policy_value(
+                            normalize_account_threshold, entry.get("threshold"), None
+                        ),
+                        priority=self._policy_value(normalize_account_priority, entry.get("priority"), 0),
+                        disabled=entry.get("disabled") is True,
                     )
                 )
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, OverflowError, TypeError, ValueError):
                 continue
         return sorted(result, key=lambda a: a.number)
+
+    @staticmethod
+    def _policy_value(normalize, value, default):
+        try:
+            return normalize(value)
+        except (ValueError, OverflowError):
+            return default
+
+    def _is_available(self, account: AgyAccount) -> bool:
+        return not account.deleting and (self._slot_dir(account.storage_number) / TOKEN_NAME).is_file()
+
+    def accounts(self) -> list[AgyAccount]:
+        return [account for account in self._index() if self._is_available(account)]
 
     def _save_accounts(self, accounts: list[AgyAccount]) -> None:
         payload = {
@@ -390,6 +440,11 @@ class AgyManager:
                     "alias": a.alias,
                     "addedAt": a.added_at,
                     "slotId": a.slot_id,
+                    **({"storageNumber": a.storage_number} if a.storage_number != a.number else {}),
+                    **({"deleting": True} if a.deleting else {}),
+                    **({"threshold": a.threshold} if a.threshold is not None else {}),
+                    **({"priority": a.priority} if a.priority else {}),
+                    **({"disabled": True} if a.disabled else {}),
                 }
                 for a in sorted(accounts, key=lambda a: a.number)
             ],
@@ -498,10 +553,12 @@ class AgyManager:
         self, email: str, token: bytes, project: bytes | None, alias: str | None,
         *, from_scratch: bool = False,
     ) -> tuple[AgyAccount, bool]:
-        accounts = self.accounts()
+        accounts = self._index()
         if alias is not None:
             self._check_alias_free(accounts, alias, email)
         existing = self._by_email(accounts, email)
+        if existing is not None and existing.deleting:
+            raise AgyError("Finish removing this agy account by slot number before saving it again")
         if from_scratch:
             live_token = _read(self.live_token_path)
             live = token_email(live_token)
@@ -518,7 +575,7 @@ class AgyManager:
                 # is still live and the next add or switch can save it.
                 self._publish_live(token, project)
         if existing is not None:
-            self._store_slot(existing.number, token, project, from_scratch=from_scratch)
+            self._store_slot(existing.storage_number, token, project, from_scratch=from_scratch)
             if alias is not None and existing.alias != alias:
                 existing.alias = alias
                 self._save_accounts(accounts)
@@ -527,19 +584,23 @@ class AgyManager:
         # login in an unindexed slot. Allocate beyond on-disk slots too.
         slots = self.backup_dir / "slots"
         occupied = [int(slot.name) for slot in slots.glob("*") if slot.name.isdecimal()]
-        number = max(occupied + [a.number for a in accounts], default=0) + 1
+        storage = max(occupied + [a.storage_number for a in accounts], default=0) + 1
+        number = max([storage - 1, *(a.number for a in accounts)]) + 1
         account = AgyAccount(
             number=number,
             email=email,
+            storage_number=storage,
             alias=alias,
             added_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             slot_id=uuid4().hex,
         )
-        self._store_slot(number, token, project, from_scratch=from_scratch)
+        self._store_slot(storage, token, project, from_scratch=from_scratch)
         try:
             self._save_accounts([*accounts, account])
         except OSError as e:
-            raise AgyError(f"Could not index agy account; its login is preserved in slot {number}") from e
+            raise AgyError(
+                f"Could not index agy account; its login is preserved in slots/{storage}"
+            ) from e
         return account, True
 
     @staticmethod
@@ -563,24 +624,73 @@ class AgyManager:
     def set_alias(self, identifier: str, alias: str | None) -> AgyAccount:
         normalized = self._check_alias(alias)
         with self._locked():
-            accounts = self.accounts()
-            account = self.resolve(identifier, accounts)
+            accounts = self._index()
+            account = self.resolve(identifier, [a for a in accounts if self._is_available(a)])
             if normalized is not None:
                 self._check_alias_free(accounts, normalized, account.email)
             account.alias = normalized
             self._save_accounts(accounts)
             return account
 
+    def move(self, identifier: str, destination: int) -> tuple[int, bool]:
+        """Assign a display slot by atomically publishing the account index."""
+        if destination < 1:
+            raise AgyError("Destination must be a positive slot number")
+        with self._locked():
+            accounts = self._index()
+            source = self.resolve(identifier, [a for a in accounts if self._is_available(a)])
+            limit = max(99, accounts[-1].number)
+            if destination > limit:
+                raise AgyError(f"Destination must be between 1 and {limit}")
+            target = next((a for a in accounts if a.number == destination), None)
+            if target is source:
+                return source.number, False
+            if target is not None and not self._is_available(target):
+                raise AgyError(f"Finish removing agy slot {destination} before moving to it")
+            accounts[accounts.index(source)] = replace(source, number=destination)
+            if target is not None:
+                accounts[accounts.index(target)] = replace(target, number=source.number)
+            self._save_accounts(accounts)
+            return source.number, target is not None
+
+    def set_auto_policy(
+        self, identifier: str, *, threshold: str | None, priority: str | None, disabled: bool | None,
+    ) -> AgyAccount:
+        with self._locked():
+            accounts = self._index()
+            account = self.resolve(identifier, [a for a in accounts if self._is_available(a)])
+            try:
+                if threshold is not None:
+                    account.threshold = (
+                        None if threshold == "default" else normalize_account_threshold(threshold)
+                    )
+                if priority is not None:
+                    account.priority = normalize_account_priority(priority)
+            except (ValueError, OverflowError):
+                raise AgyError("Invalid agy threshold or priority (see `cswap agy policy --help`)") from None
+            if disabled is not None:
+                account.disabled = disabled
+            self._save_accounts(accounts)
+            return account
+
+    def removal_account(self, identifier: str) -> AgyAccount:
+        return self.resolve(identifier, self._index())
+
     def remove(self, identifier: str, *, expected: AgyAccount | None = None) -> AgyAccount:
         """Forget a slot. The live agy login is left as it is."""
         with self._locked():
-            accounts = self.accounts()
+            accounts = self._index()
             account = self.resolve(identifier, accounts)
             if expected is not None and (
-                not _same(account.email, expected.email) or account.slot_id != expected.slot_id
+                not _same(account.email, expected.email)
+                or account.slot_id != expected.slot_id
+                or account.storage_number != expected.storage_number
             ):
                 raise AgyError("The agy slot changed during confirmation; retry removal")
-            slot = self._slot_dir(account.number)
+            slot = self._slot_dir(account.storage_number)
+            if not account.deleting:
+                account.deleting = True
+                self._save_accounts(accounts)
             try:
                 try:
                     slot.lstat()
@@ -602,21 +712,21 @@ class AgyManager:
         if not accounts:
             raise AgyError("No agy accounts saved yet (`cswap agy add`)")
         current = self._by_email(accounts, self.live_email())
-        if current is None:
-            return accounts[0]
-        index = accounts.index(current)
-        return accounts[(index + 1) % len(accounts)]
+        eligible = [account for account in accounts if not account.disabled]
+        if not eligible:
+            raise AgyError("No agy accounts enabled for rotation")
+        return min(eligible, key=lambda a: rotation_order(a, current))
 
     def _switch_process_warnings(self, *, force: bool) -> list[str]:
         pids = self._find_processes()
         if pids is None:
             if force:
                 return ["Could not verify agy is stopped. Running processes may restore the old login."]
-            raise AgyError(
+            raise AgyProcessesBusy(
                 "Could not check for running agy processes; close agy before replacing the live login"
             )
         if pids and not force:
-            raise AgyError(
+            raise AgyProcessesBusy(
                 f"{len(pids)} agy process(es) running (PID {', '.join(map(str, pids))}). "
                 "Close them before replacing the live login."
             )
@@ -627,7 +737,10 @@ class AgyManager:
             ]
         return []
 
-    def switch(self, identifier: str | None = None, *, force: bool = False) -> dict:
+    def switch(
+        self, identifier: str | None = None, *, force: bool = False,
+        expected: tuple[AgyAccount, AgyAccount] | None = None,
+    ) -> dict:
         """Make a slot the live agy login. See the module docstring for the steps."""
         self._require_default_live_home()
         with self._live_locked(), self._locked():
@@ -645,25 +758,27 @@ class AgyManager:
                     "Move it aside before switching."
                 )
             outgoing = self._by_email(accounts, live)
+            if expected is not None and (outgoing, target) != expected:
+                raise AgyError("The agy accounts changed during auto-switch; retry")
             if live is not None and outgoing is None:
                 raise AgyError(
                     "The account agy is signed in to has no slot, and switching would "
                     "discard its only copy. Save it first with `cswap agy add`."
                 )
             if outgoing is not None and outgoing.number == target.number:
-                self._store_slot(outgoing.number, live_token, _read(self.live_project_path))
+                self._store_slot(outgoing.storage_number, live_token, _read(self.live_project_path))
                 return {"account": target, "changed": False, "warnings": warnings}
 
-            slot = self._slot_dir(target.number)
+            slot = self._slot_dir(target.storage_number)
             token = _read(slot / TOKEN_NAME)
             if token is None or not _same(token_email(token), target.email):
-                raise AgyError(
+                raise AgyTargetUnavailable(
                     f"The saved login of agy Account {target.number} is missing, incomplete, "
                     "or belongs to another account; sign in again with `cswap agy login`"
                 )
             project = _read(slot / PROJECT_NAME)
             if outgoing is not None:
-                self._store_slot(outgoing.number, live_token, _read(self.live_project_path))
+                self._store_slot(outgoing.storage_number, live_token, _read(self.live_project_path))
             warnings = self._switch_process_warnings(force=force) or warnings
             if _read(self.live_token_path) != live_token:
                 raise AgyError("The live agy login changed during the switch; retry")
@@ -764,28 +879,40 @@ class AgyManager:
         """
         self._require_default_live_home()
         with self._live_locked():
-            email = self.live_email()
-            if email is None:
-                raise AgyError("agy is not signed in")
-            account = self._by_email(self.accounts(), email)
-            agy = self.agy_bin()
-            with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
+            attempted_at = time.time()
+            account, email, rows = self._usage_locked()
+            if account is not None:
                 try:
-                    result = subprocess.run(
-                        [agy, "-p", "/quota"],
-                        cwd=cwd,
-                        env={**os.environ, "NO_COLOR": "1"},
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
-                        timeout=QUOTA_TIMEOUT_S,
-                    )
-                except subprocess.TimeoutExpired as e:
-                    raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
-                except OSError as e:
-                    raise AgyError("Could not run agy") from e
-            if result.returncode == 0 and not _same(self.live_email(), email):
-                raise AgyError("The live agy account changed during quota collection; retry")
+                    with self._locked():
+                        self._record_quota(account, rows)
+                        self._write_quota_json(self._poll_path, attempted_at)
+                except (AgyError, OSError):
+                    _logger.warning("Could not cache the agy quota reading")
+            return account, email, rows
+
+    def _usage_locked(self) -> tuple[AgyAccount | None, str, list[QuotaRow]]:
+        email = self.live_email()
+        if email is None:
+            raise AgyError("agy is not signed in")
+        account = self._by_email(self.accounts(), email)
+        agy = self.agy_bin()
+        with tempfile.TemporaryDirectory(prefix="cswap-agy-quota-") as cwd:
+            try:
+                result = subprocess.run(
+                    [agy, "-p", "/quota"],
+                    cwd=cwd,
+                    env={**os.environ, "NO_COLOR": "1"},
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=QUOTA_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired as e:
+                raise AgyError(f"agy -p /quota timed out after {QUOTA_TIMEOUT_S:.0f}s") from e
+            except OSError as e:
+                raise AgyError("Could not run agy") from e
+        if result.returncode == 0 and not _same(self.live_email(), email):
+            raise AgyError("The live agy account changed during quota collection; retry")
         if result.returncode == 2:
             raise AgyError("agy /quota is not available for API key logins")
         if result.returncode != 0:
@@ -794,3 +921,82 @@ class AgyManager:
         if not rows:
             raise AgyError("Could not read the agy /quota output")
         return account, email, rows
+
+    @property
+    def _poll_path(self) -> Path:
+        return self.backup_dir / "quota-attempt.json"
+
+    @staticmethod
+    def _read_quota_json(path: Path):
+        try:
+            return json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _write_quota_json(path: Path, data) -> None:
+        atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+    def _quota_path(self, account: AgyAccount) -> Path:
+        return self._slot_dir(account.storage_number) / "quota.json"
+
+    def cached_quota(self, account: AgyAccount) -> list[QuotaRow]:
+        rows = self._read_quota_json(self._quota_path(account))
+        result = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            limit = row.get("limit")
+            pct = row.get("remainingPercent")
+            if (
+                limit in ("Weekly Limit Remaining", "Five Hour Limit Remaining")
+                and type(pct) in (int, float) and 0 <= pct <= 100
+            ):
+                reset = row.get("resetsAt")
+                result.append(QuotaRow(
+                    "Gemini Models", limit, pct, _reset_time(reset) if isinstance(reset, str) else None
+                ))
+        return result
+
+    def _record_quota(self, account: AgyAccount, rows: list[QuotaRow]) -> None:
+        # Resolve again after the subprocess. A move keeps the same storage
+        # directory, while deletion or replacement invalidates this observation.
+        current = self._by_email(self.accounts(), account.email)
+        if current is not None and (
+            current.storage_number, current.slot_id
+        ) == (account.storage_number, account.slot_id):
+            gemini = [row.to_json() for row in rows if row.group == "Gemini Models"]
+            self._write_quota_json(self._quota_path(current), gemini)
+
+    def auto_snapshot(
+        self, *, now: float, interval: float, dry_run: bool
+    ) -> tuple[AgyAccount | None, list[AgyAccount]]:
+        """Refresh only the managed live login, with one attempt per interval.
+
+        Reserve before fetching so a failed subprocess or a restarted loop
+        still backs off. The live lock spans the fetch. The store lock covers
+        only reservation and persistence.
+        """
+        accounts = self.accounts()
+        active = self._by_email(accounts, self.live_email()) if accounts else None
+        if dry_run or active is None or not self._poll_due(now, interval):
+            return active, accounts
+        with self._live_locked():
+            with self._locked():
+                accounts = self.accounts()
+                active = self._by_email(accounts, self.live_email())
+                if active is None or not self._poll_due(now, interval):
+                    return active, accounts
+                self._write_quota_json(self._poll_path, now)
+            checked, _, rows = self._usage_locked()
+            with self._locked():
+                if checked is not None:
+                    self._record_quota(checked, rows)
+                accounts = self.accounts()
+                return self._by_email(accounts, self.live_email()), accounts
+
+    def _poll_due(self, now: float, interval: float) -> bool:
+        last = self._read_quota_json(self._poll_path)
+        if type(last) not in (int, float) or not 0 <= last <= now:
+            return True
+        return now - last >= interval
