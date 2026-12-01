@@ -137,6 +137,26 @@ def get_backup_root() -> Path:
     return get_legacy_backup_root()
 
 
+def get_agy_cli_dir(home: Path | None = None) -> Path:
+    """Return the Antigravity CLI (``agy``) state directory.
+
+    ``~/.gemini/antigravity-cli``, where agy 1.5.21 on Linux keeps its login
+    (``antigravity-oauth-token``) and its ``cache/``. ``home`` stands in for
+    ``$HOME``, for a scratch profile.
+    """
+    return (home if home is not None else Path.home()) / ".gemini" / "antigravity-cli"
+
+
+def get_agy_token_path(home: Path | None = None) -> Path:
+    """Return the file agy keeps its OAuth login in."""
+    return get_agy_cli_dir(home) / "antigravity-oauth-token"
+
+
+def get_agy_backup_dir() -> Path:
+    """Return where cswap keeps its agy account slots: ``<backup root>/agy``."""
+    return get_backup_root() / "agy"
+
+
 # Names that any prior cswap run may have created in the backup root without
 # user data being present (logger output, update-check + usage cache). The
 # migration treats a target containing only these as effectively empty, since

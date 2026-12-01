@@ -3,6 +3,8 @@
 
 # claude-swap
 
+> This repository (`agentSwap`) is a fork of [realiti4/claude-swap](https://github.com/realiti4/claude-swap) (MIT, © its authors; see [LICENSE](LICENSE)) that adds [Antigravity CLI (agy) accounts](#antigravity-cli-agy-accounts--agy-계정).
+
 Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
 ## Installation
@@ -237,6 +239,26 @@ cswap purge                     # Remove all claude-swap data
 ```
 
 The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working.
+
+### Antigravity CLI (agy) accounts / agy 계정
+
+`cswap agy`는 Antigravity CLI(`agy`) 로그인 여러 개를 보관하고 agy가 쓰는 계정을 바꿉니다. Claude Code 계정과 저장 데이터는 건드리지 않습니다.
+
+```bash
+cswap agy add --alias main   # 지금 agy에 로그인된 계정을 저장
+cswap agy login              # 임시 프로필에서 agy를 띄워 다른 계정으로 로그인 → 저장 (현재 로그인은 그대로)
+cswap agy list [--json]      # 저장된 계정 (active = 지금 agy가 쓰는 계정)
+cswap agy status [--json]
+cswap agy switch [num|alias|email] [--force]   # 대상 없이 쓰면 다음 계정으로
+cswap agy usage [--json]     # 현재 계정의 Gemini 5시간·주간 사용량 (agy -p /quota)
+cswap agy alias <num> <name> | --unset
+cswap agy remove <num> [-y]
+```
+
+- 실행 중인 `agy` 프로세스가 있으면 전환을 거부합니다. agy가 토큰을 갱신하면서 예전 계정을 다시 써 넣기 때문입니다. `--force`로 전환한 뒤에는 agy를 다시 시작하세요.
+- 전환 직전 현재 로그인 파일을 그 계정의 보관본에 다시 저장하므로, agy가 갱신한 토큰을 잃지 않습니다. 저장되지 않은 계정의 로그인은 덮어쓰지 않습니다.
+- `agy logout`은 쓰지 마세요. 저장해 둔 토큰이 무효가 될 수 있습니다. 새 계정은 `cswap agy login`으로 추가합니다.
+- 보관 위치: 백업 디렉터리 아래 `agy/`. `cswap purge`는 이것도 지웁니다.
 
 ## Tips
 

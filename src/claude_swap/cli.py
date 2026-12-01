@@ -780,6 +780,198 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _agy_command(argv: list[str]) -> None:
+    """Handle `cswap agy <command>`: Antigravity CLI accounts.
+
+    Kept apart from the Claude Code commands and their storage; the slots and
+    the switch rules are described in ``claude_swap.agy``.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} agy",
+        description=(
+            "Keep several Antigravity CLI (agy) logins and switch the one agy "
+            "uses. Claude Code accounts are not affected."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap agy add --alias work          # save the account agy is signed in to
+  cswap agy login                     # sign in to another account; the live one stays
+  cswap agy list
+  cswap agy switch                    # rotate to the next saved account
+  cswap agy switch work
+  cswap agy usage                     # Gemini quota of the live account
+        """,
+    )
+    sub = parser.add_subparsers(dest="action", metavar="<command>")
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="List saved agy accounts")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_status = sub.add_parser("status", help="Show the account agy is signed in to")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_add = sub.add_parser("add", help="Save the account agy is signed in to")
+    p_add.add_argument("--alias", help="Short name for the account")
+    p_login = sub.add_parser(
+        "login",
+        help="Sign in to another account in a scratch profile and save it "
+        "(the live login stays)",
+    )
+    p_login.add_argument("--alias", help="Short name for the account")
+    p_switch = sub.add_parser("switch", help="Make a saved account the live agy login")
+    p_switch.add_argument(
+        "account", nargs="?", metavar="NUM|ALIAS|EMAIL", help="Omit to rotate to the next"
+    )
+    p_switch.add_argument(
+        "--force",
+        action="store_true",
+        help="Switch even while agy processes run (they keep the old account)",
+    )
+    p_switch.add_argument("--json", action="store_true", help="Output JSON")
+    p_remove = sub.add_parser("remove", aliases=["rm"], help="Forget a saved account")
+    p_remove.add_argument("account", metavar="NUM|ALIAS|EMAIL")
+    p_remove.add_argument("-y", "--yes", action="store_true", help="Do not ask to confirm")
+    p_alias = sub.add_parser("alias", help="Set or remove an account's alias")
+    p_alias.add_argument("account", metavar="NUM|ALIAS|EMAIL")
+    p_alias.add_argument("alias_name", nargs="?", metavar="NAME")
+    p_alias.add_argument("--unset", action="store_true", help="Remove the alias")
+    p_usage = sub.add_parser("usage", help="Show the live account's Gemini quota (agy -p /quota)")
+    p_usage.add_argument("--json", action="store_true", help="Output JSON with every row")
+
+    args = parser.parse_args(argv)
+    action = {"ls": "list", "rm": "remove"}.get(args.action, args.action)
+    if action is None:
+        action = "list"
+        args.json = False
+    if action == "alias" and bool(args.unset) == bool(args.alias_name):
+        p_alias.error("give NAME, or --unset")
+
+    from datetime import datetime
+
+    from claude_swap.agy import AgyError, AgyManager
+
+    want_json = bool(getattr(args, "json", False))
+    try:
+        if sys.platform != "win32" and os.geteuid() == 0:
+            raise AgyError("Do not run cswap agy as root")
+        manager = AgyManager()
+        if action == "list":
+            rows = manager.rows()
+            if want_json:
+                print(json.dumps({"schemaVersion": 1, "accounts": rows}, indent=2))
+                return
+            if not rows:
+                print(dimmed("No agy accounts saved. Run `cswap agy add` while agy is signed in."))
+                return
+            print(bolded("agy accounts:"))
+            for row in rows:
+                alias = f" [{row['alias']}]" if row.get("alias") else ""
+                mark = accent(" (active)") if row["active"] else ""
+                print(f"  {row['number']}: {row['email']}{muted(alias)}{mark}")
+        elif action == "status":
+            state = manager.status()
+            if want_json:
+                print(json.dumps({"schemaVersion": 1, **state}, indent=2))
+                return
+            if not state["loggedIn"]:
+                print(dimmed("agy is not signed in"))
+            elif state["managed"]:
+                alias = f" [{state['alias']}]" if state["alias"] else ""
+                print(f"agy: Account {state['number']} ({state['email']}){alias}")
+            else:
+                print(f"agy: {state['email']} {muted('(not saved; run `cswap agy add`)')}")
+            running = state["runningProcesses"]
+            if running:
+                print(muted(f"{running} agy process(es) running"))
+        elif action == "add":
+            account, created = manager.add(args.alias)
+            verb = "Added" if created else "Updated"
+            print(f"{accent(verb)} agy {account.label()}")
+        elif action == "login":
+            print(
+                dimmed(
+                    "Starting agy in a scratch profile. Sign in, then quit agy "
+                    "(/exit or Ctrl-C). Your current agy login is not touched."
+                )
+            )
+            account, created = manager.login(args.alias)
+            verb = "Added" if created else "Refreshed"
+            print(f"{accent(verb)} agy {account.label()}")
+            print(dimmed(f"Run `cswap agy switch {account.number}` to use it."))
+        elif action == "switch":
+            result = manager.switch(args.account, force=args.force)
+            account = result["account"]
+            for message in result["warnings"]:
+                warning(message, file=sys.stderr if want_json else None)
+            if want_json:
+                print(
+                    json.dumps(
+                        {
+                            "schemaVersion": 1,
+                            "number": account.number,
+                            "email": account.email,
+                            "changed": result["changed"],
+                        },
+                        indent=2,
+                    )
+                )
+            elif result["changed"]:
+                print(f"{accent('Switched')} agy to {account.label()}")
+                print(dimmed("Start agy again for it to use this account."))
+            else:
+                print(f"agy is already signed in to {account.label()}")
+        elif action == "remove":
+            account = manager.resolve(args.account)
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    raise AgyError("Pass --yes to remove without a prompt")
+                answer = input(f"Remove agy {account.label()}? [y/N] ").strip().lower()
+                if answer not in ("y", "yes"):
+                    print(dimmed("Cancelled"))
+                    return
+            account = manager.remove(str(account.number))
+            print(f"{accent('Removed')} agy {account.label()}")
+        elif action == "alias":
+            account = manager.set_alias(args.account, None if args.unset else args.alias_name)
+            if account.alias:
+                print(f"{accent('Set alias')} '{account.alias}' for agy Account {account.number}")
+            else:
+                print(f"{accent('Removed alias')} for agy Account {account.number}")
+        elif action == "usage":
+            account, email, rows = manager.usage()
+            if want_json:
+                print(
+                    json.dumps(
+                        {
+                            "schemaVersion": 1,
+                            "number": account.number if account else None,
+                            "email": email,
+                            "limits": [r.to_json() for r in rows],
+                        },
+                        indent=2,
+                    )
+                )
+                return
+            who = account.label() if account else email
+            print(bolded(f"agy {who}: Gemini quota"))
+            gemini = [r for r in rows if r.group == "Gemini Models"] or rows
+            for row in gemini:
+                name = row.limit.replace(" Remaining", "")
+                reset = ""
+                if row.resets_at:
+                    when = datetime.fromisoformat(row.resets_at.replace("Z", "+00:00"))
+                    reset = muted(f"  resets {when.astimezone():%m-%d %H:%M}")
+                print(f"  {name}: {row.used_percent:.0f}% used{reset}")
+    except (AgyError, OSError) as e:
+        if want_json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -1506,6 +1698,9 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
+    if argv and argv[0] == "agy":
+        _agy_command(argv[1:])
+        return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -1561,6 +1756,7 @@ Commands:
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
+  %(prog)s agy <command>              manage Antigravity CLI (agy) accounts (see agy --help)
   %(prog)s upgrade                    self-upgrade to latest
   %(prog)s purge                      remove all claude-swap data
 
