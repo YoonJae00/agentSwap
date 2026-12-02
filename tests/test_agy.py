@@ -341,8 +341,8 @@ def test_cli_never_prints_tokens_and_json_shapes(temp_home, capsys):
         data = json.loads(out)
         assert data["schemaVersion"] == 1
         assert data["accounts"] == [
-            {"number": 1, "email": "a@example.com", "active": False, "alias": "work"},
-            {"number": 2, "email": "b@example.com", "active": True},
+            {"number": 1, "email": "a@example.com", "active": False, "alias": "work", "usage": None},
+            {"number": 2, "email": "b@example.com", "active": True, "usage": None},
         ]
 
         code, out, _ = _run_cli(["agy", "status", "--json"], capsys)
@@ -1028,7 +1028,9 @@ def test_auto_cli_opt_in_and_dry_run(manager, temp_home, capsys):
         assert not manager._poll_path.exists()
         code, out, _ = _run_cli(args, capsys)
         assert code == 0
-        payload = json.loads(out)
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        assert [e["event"] for e in events] == ["agy-poll", "agy-auto"]
+        payload = events[1]
         assert (payload["event"], payload["status"], payload["target"]) == ("agy-auto", "switched", 1)
         assert "@example.com" not in out
         assert manager.status()["number"] == 1
@@ -1884,3 +1886,234 @@ def test_macos_keychain_cleanup_failure_warns_keeps_file_and_succeeds(
     assert token_email(agy_module._decode_macos_keychain_token(stored)) == "a@example.com"
     assert manager.live_token_path.read_bytes() == distinct_file
     assert manager.status()["number"] == 1
+
+
+# -- agy usage visibility (list cache + auto status lines) -------------------
+
+
+def test_agy_list_json_and_human_show_cached_quota_without_running_agy(
+    manager, temp_home, capsys
+):
+    _sign_in(temp_home, "main@example.com", "A1")
+    manager.add(alias="main")
+    _sign_in(temp_home, "sub@example.com", "B1")
+    manager.add(alias="sub")
+    _sign_in(temp_home, "never@example.com", "C1")
+    manager.add()
+    manager.switch("sub")
+
+    main_acc = manager.resolve("main")
+    sub_acc = manager.resolve("sub")
+    with manager._locked():
+        manager._record_quota(
+            main_acc,
+            [
+                QuotaRow("Gemini Models", "Five Hour Limit Remaining", 100.0, "2020-01-01T00:00:00Z"),
+                QuotaRow("Gemini Models", "Weekly Limit Remaining", 60.0, "2099-01-08T00:00:00Z"),
+            ],
+            fetched_at=1796179000.0,
+        )
+        manager._record_quota(
+            sub_acc,
+            [
+                QuotaRow("Gemini Models", "Five Hour Limit Remaining", 92.0, "2099-01-01T05:00:00Z"),
+                QuotaRow("Gemini Models", "Weekly Limit Remaining", 79.0, "2099-01-08T00:00:00Z"),
+                QuotaRow("Claude and GPT models", "Weekly Limit Remaining", 100.0, None),
+            ],
+            fetched_at=1796179175.0,
+        )
+
+    with patch.object(agy_module, "find_agy_processes", return_value=[]), \
+         patch.object(agy_module.subprocess, "run", side_effect=AssertionError("must not run agy")):
+        code, out, err = _run_cli(["agy", "list", "--json"], capsys)
+        assert code == 0, err
+        data = json.loads(out)
+        assert data["schemaVersion"] == 1
+        by_num = {row["number"]: row for row in data["accounts"]}
+        assert by_num[1]["usage"] == {
+            "fetchedAt": "2026-12-02T02:36:40Z",
+            "fiveHour": {"usedPercent": 0.0, "resetsAt": "2020-01-01T00:00:00Z"},
+            "weekly": {"usedPercent": 40.0, "resetsAt": "2099-01-08T00:00:00Z"},
+        }
+        assert by_num[2]["active"] is True
+        assert by_num[2]["usage"] == {
+            "fetchedAt": "2026-12-02T02:39:35Z",
+            "fiveHour": {"usedPercent": 8.0, "resetsAt": "2099-01-01T05:00:00Z"},
+            "weekly": {"usedPercent": 21.0, "resetsAt": "2099-01-08T00:00:00Z"},
+        }
+        assert by_num[3]["usage"] is None
+
+        code, human_out, err = _run_cli(["agy", "list"], capsys)
+        assert code == 0, err
+        lines = [line for line in human_out.splitlines() if line.strip()]
+        assert any("1: main@example.com" in line and "5h ? · 7d 40%" in line for line in lines)
+        assert any("2: sub@example.com" in line and "5h 8% · 7d 21%" in line for line in lines)
+        assert any("3: never@example.com" in line and "5h" not in line and "7d" not in line for line in lines)
+
+
+def test_agy_cached_quota_reads_legacy_list_format_with_mtime_fetched_at(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    acc = manager.resolve("2")
+    legacy_rows = [
+        QuotaRow("Gemini Models", "Five Hour Limit Remaining", 80.0, "2099-01-01T05:00:00Z").to_json(),
+        QuotaRow("Gemini Models", "Weekly Limit Remaining", 55.0, "2099-01-08T00:00:00Z").to_json(),
+    ]
+    quota_path = manager._quota_path(acc)
+    quota_path.write_text(json.dumps(legacy_rows), encoding="utf-8")
+    os.utime(quota_path, (1796179175, 1796179175))
+
+    usage = manager.cached_usage_json(acc)
+    assert usage == {
+        "fetchedAt": "2026-12-02T02:39:35Z",
+        "fiveHour": {"usedPercent": 20.0, "resetsAt": "2099-01-01T05:00:00Z"},
+        "weekly": {"usedPercent": 45.0, "resetsAt": "2099-01-08T00:00:00Z"},
+    }
+
+
+def test_agy_auto_below_threshold_emits_on_fresh_fetch_dedupes_between_and_hides_emails(
+    manager, temp_home
+):
+    _sign_in(temp_home, "main-secret@example.com", "A1")
+    manager.add(alias="main")
+    _sign_in(temp_home, "sub-secret@example.com", "B1")
+    manager.add(alias="sub")
+
+    main_acc = manager.resolve("main")
+    sub_acc = manager.resolve("sub")
+    with manager._locked():
+        manager._record_quota(
+            main_acc,
+            [
+                QuotaRow("Gemini Models", "Five Hour Limit Remaining", 100.0, "2099-01-01T05:00:00Z"),
+                QuotaRow("Gemini Models", "Weekly Limit Remaining", 60.0, "2099-01-08T00:00:00Z"),
+            ],
+            fetched_at=1796178000.0,
+        )
+
+    fresh_rows = [
+        QuotaRow("Gemini Models", "Weekly Limit Remaining", 79.0, "2099-01-08T00:00:00Z"),
+        QuotaRow("Gemini Models", "Five Hour Limit Remaining", 92.0, "2099-01-01T05:00:00Z"),
+    ]
+    clock = [1796179175.0]
+    engine = AgyAutoSwitch(
+        manager,
+        AgyAutoSwitchSettings(enabled=True, threshold=90.0, interval_seconds=300.0),
+        clock=lambda: clock[0],
+    )
+    with patch.object(manager, "_usage_locked", return_value=(sub_acc, sub_acc.email, fresh_rows)) as quota:
+        # Tick 1 (t=0): fresh quota fetched -> emits poll + below-threshold no-switch.
+        events1 = engine.tick_events()
+        assert quota.call_count == 1
+        assert [e.kind for e in events1] == ["agy-poll", "agy-no-switch"]
+        assert events1[0].human() == (
+            "agy Account 2 [sub]: 5h 8% · 7d 21% used (switch at 90%) "
+            "| others: #1 [main]: 5h 0% · 7d 40%"
+        )
+        assert events1[1].human() == "agy no switch: below-threshold (7d 21% < 90%)"
+        assert events1[0].outcome == TickOutcome.NO_ACTION
+        assert events1[1].outcome == TickOutcome.NO_ACTION
+        poll_json = events1[0].to_json()
+        no_switch_json = events1[1].to_json()
+        assert poll_json["provider"] == "agy"
+        assert poll_json["active"] == {"number": 2, "alias": "sub"}
+        assert poll_json["windowsPct"] == {"2": {"5h": 8.0, "7d": 21.0}, "1": {"5h": 0.0, "7d": 40.0}}
+        assert poll_json["fetchedAt"] == "2026-12-02T02:39:35Z"
+        assert no_switch_json["reason"] == "below-threshold"
+        assert no_switch_json["detail"] == "7d 21% < 90%"
+        for text in (
+            events1[0].human(), events1[1].human(),
+            json.dumps(poll_json), json.dumps(no_switch_json),
+        ):
+            assert "example.com" not in text
+
+        # Intermediate ticks before 300s interval -> silent (no spam between fetches).
+        for dt in (15.0, 60.0, 299.0):
+            clock[0] = 1796179175.0 + dt
+            assert engine.tick_events() == []
+        assert quota.call_count == 1
+
+        # Next fresh fetch at +300s -> emits again even if percentages are unchanged.
+        clock[0] = 1796179175.0 + 300.0
+        events2 = engine.tick_events()
+        assert quota.call_count == 2
+        assert [e.kind for e in events2] == ["agy-poll", "agy-no-switch"]
+        assert events2[0].to_json()["fetchedAt"] == "2026-12-02T02:44:35Z"
+
+
+def test_agy_auto_dry_run_below_threshold_emits_once_and_dedupes(manager, temp_home):
+    _two_accounts(manager, temp_home)
+    sub_acc = manager.resolve("2")
+    with manager._locked():
+        manager._record_quota(
+            sub_acc,
+            [QuotaRow("Gemini Models", "Five Hour Limit Remaining", 85.0, "2099-01-01T05:00:00Z")],
+            fetched_at=1796179175.0,
+        )
+    engine = AgyAutoSwitch(
+        manager,
+        AgyAutoSwitchSettings(enabled=True, threshold=90.0, weekly_threshold=95.0),
+        dry_run=True,
+        clock=lambda: 1796179200.0,
+    )
+    events1 = engine.tick_events()
+    assert [e.kind for e in events1] == ["agy-poll", "agy-no-switch"]
+    assert "switch at 90%, 7d 95%" in events1[0].human()
+    assert "5h 15% < 90%" in events1[1].human()
+    assert engine.tick_events() == []
+
+
+def test_auto_cli_startup_line_and_below_threshold_once(manager, temp_home, capsys):
+    class ShortClaudeEngine:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def tick(self):
+            return TickOutcome.NO_ACTION
+
+        def stop(self):
+            pass
+
+        def run_loop(self):
+            return 0
+
+    _sign_in(temp_home, "main@example.com", "A1")
+    manager.add(alias="main")
+    _sign_in(temp_home, "sub@example.com", "B1")
+    manager.add(alias="sub")
+    sub_acc = manager.resolve("sub")
+    root = manager.backup_dir.parent
+
+    fresh_rows = [
+        QuotaRow("Gemini Models", "Five Hour Limit Remaining", 92.0, "2099-01-01T05:00:00Z"),
+        QuotaRow("Gemini Models", "Weekly Limit Remaining", 79.0, "2099-01-08T00:00:00Z"),
+    ]
+
+    with patch("claude_swap.autoswitch.AutoSwitchEngine", ShortClaudeEngine), \
+         patch.object(AgyManager, "_usage_locked", return_value=(sub_acc, sub_acc.email, fresh_rows)), \
+         patch.object(agy_module, "find_agy_processes", return_value=[]):
+        # Loop startup line when agy auto-switch is off.
+        code, out, err = _run_cli(["auto"], capsys)
+        assert code == 0, err
+        assert "agy auto-switch: off (enable with cswap config set agy.autoswitch.enabled true)" in out
+
+        # Enable agy auto-switch and check loop startup line.
+        set_setting(root, "agy.autoswitch.enabled", "true")
+        code, out, err = _run_cli(["auto"], capsys)
+        assert code == 0, err
+        assert "agy auto-switch: on (threshold 90%, every 300s)" in out
+
+        # `--once` below threshold exits 2 (NO_ACTION) and prints status + no-switch without emails.
+        manager._poll_path.unlink(missing_ok=True)
+        code, out, err = _run_cli(["auto", "--once"], capsys)
+        assert code == 2, err
+        assert "agy Account 2 [sub]: 5h 8% · 7d 21% used (switch at 90%)" in out
+        assert "agy no switch: below-threshold (7d 21% < 90%)" in out
+        assert "@example.com" not in out
+
+        # `--once --json` below threshold exits 2 and emits agy-poll + agy-no-switch JSONL.
+        manager._poll_path.unlink(missing_ok=True)
+        code, out, err = _run_cli(["auto", "--once", "--json"], capsys)
+        assert code == 2, err
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        assert [e["event"] for e in events] == ["agy-poll", "agy-no-switch"]
+        assert "@example.com" not in out

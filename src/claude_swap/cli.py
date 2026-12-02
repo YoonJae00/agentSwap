@@ -890,9 +890,33 @@ Examples:
     if action == "alias" and bool(args.unset) == bool(args.alias_name):
         p_alias.error("give NAME, or --unset")
 
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     from claude_swap.agy import AgyError, AgyManager
+
+    def _format_agy_list_usage(usage: dict | None, now_ts: float) -> str:
+        if not isinstance(usage, dict):
+            return ""
+        parts = []
+        for key, label in (("fiveHour", "5h"), ("weekly", "7d")):
+            window = usage.get(key)
+            if not isinstance(window, dict):
+                continue
+            pct = window.get("usedPercent")
+            if not isinstance(pct, (int, float)):
+                continue
+            resets_at = window.get("resetsAt")
+            expired = False
+            if isinstance(resets_at, str):
+                try:
+                    expired = (
+                        datetime.fromisoformat(resets_at.replace("Z", "+00:00")).timestamp()
+                        <= now_ts
+                    )
+                except ValueError:
+                    pass
+            parts.append(f"{label} ?" if expired else f"{label} {pct:.0f}%")
+        return " · ".join(parts)
 
     want_json = bool(getattr(args, "json", False))
     try:
@@ -910,12 +934,15 @@ Examples:
                 print(dimmed("No agy accounts saved. Run `cswap agy add` while agy is signed in."))
                 return
             print(bolded("agy accounts:"))
+            now_ts = datetime.now(timezone.utc).timestamp()
             for row in rows:
                 alias = f" [{row['alias']}]" if row.get("alias") else ""
                 mark = accent(" (active)") if row["active"] else ""
                 if row.get("reconcilePending") and not row["active"]:
                     mark += muted(" (selected; reconcile pending)")
-                print(f"  {row['number']}: {row['email']}{muted(alias)}{mark}")
+                usage_text = _format_agy_list_usage(row.get("usage"), now_ts)
+                usage_tail = f"  {muted(usage_text)}" if usage_text else ""
+                print(f"  {row['number']}: {row['email']}{muted(alias)}{mark}{usage_tail}")
         elif action == "status":
             state = manager.status()
             if want_json:
@@ -1197,11 +1224,16 @@ Defaults live in settings.json in the backup root; flags override them.
     def human_emit(event: AutoSwitchEvent) -> None:
         stamp = _time.strftime("%H:%M:%S")
         line = event.human()
-        if event.kind == "switch":
+        if event.kind == "switch" or (
+            event.kind == "agy-auto" and getattr(event, "status", None) in ("switched", "dry-run")
+        ):
             line = accent(line)
-        elif event.kind in ("error", "account-quarantined"):
+        elif event.kind in ("error", "account-quarantined") or (
+            event.kind == "agy-auto"
+            and (getattr(event, "status", None) == "error" or getattr(event, "exhausted", False))
+        ):
             line = yellowed(line)
-        elif event.kind in ("poll", "no-switch", "sleep"):
+        elif event.kind in ("poll", "no-switch", "sleep", "agy-poll", "agy-no-switch"):
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
@@ -1232,18 +1264,19 @@ Defaults live in settings.json in the backup root; flags override them.
             outcome = engine.tick()
             if agy_settings.enabled:
                 from claude_swap.agy import AgyManager
-                from claude_swap.agy_autoswitch import AgyAutoSwitch
+                from claude_swap.agy_autoswitch import AgyAutoEvent, AgyAutoSwitch
 
                 agy_engine = AgyAutoSwitch(
                     AgyManager(backup_dir=switcher.backup_dir / "agy", home=Path.home()),
                     agy_settings,
                     dry_run=args.dry_run,
                 )
-                event = agy_engine.tick()
+                events = agy_engine.tick_events()
                 agy_outcome = TickOutcome.NO_ACTION
-                if event is not None:
+                for event in events:
                     emit(event)
-                    agy_outcome = event.outcome
+                    if isinstance(event, AgyAutoEvent):
+                        agy_outcome = event.outcome
                 for result in (TickOutcome.ERROR, TickOutcome.SWITCHED, TickOutcome.BLOCKED):
                     if result in (outcome, agy_outcome):
                         outcome = result
@@ -1281,6 +1314,24 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            if agy_settings.enabled:
+                agy_weekly = (
+                    f", weekly {pct_label(agy_settings.weekly_threshold)}%"
+                    if agy_settings.weekly_threshold is not None
+                    else ""
+                )
+                print(
+                    dimmed(
+                        f"agy auto-switch: on (threshold {pct_label(agy_settings.threshold)}%"
+                        f"{agy_weekly}, every {agy_settings.interval_seconds:.0f}s)"
+                    )
+                )
+            else:
+                print(
+                    dimmed(
+                        "agy auto-switch: off (enable with cswap config set agy.autoswitch.enabled true)"
+                    )
+                )
         agy_thread = threading.Thread(
             target=agy_engine.run_loop,
             args=(agy_stop, emit),
