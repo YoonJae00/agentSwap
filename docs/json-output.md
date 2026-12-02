@@ -51,4 +51,8 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
-With agy auto-switch enabled, `agy-auto` events include `provider: "agy"`, `status` (`pending`, `blocked`, `switched`, `dry-run` or `error`), `message`, `active` and `target` slot numbers (nullable), the boolean `exhausted`, and a `warnings` array.
+With agy auto-switch enabled, `agy-poll` reports each fresh quota reading (`provider: "agy"`, `active` slot number, optional `activeAlias`, `windowsPct`, `others`, `threshold`, optional `weeklyThreshold`, and `fetchedAt`), `agy-no-switch` reports below-threshold holds (`provider: "agy"`, `active` slot number, `reason`, `detail`), and `agy-auto` reports switch/pending/blocked/error outcomes (`provider: "agy"`, `status`, `message`, `active` and `target` slot numbers (nullable), `exhausted`, and `warnings`). Across all three agy events, `active` is the integer slot number (nullable in `agy-auto`) and emails are omitted.
+
+## `cswap agy list --json`
+
+Each account row includes `usage`: either `null` (never fetched) or an object with `fetchedAt` (ISO-8601 UTC) and the cached Gemini windows (`fiveHour`, `weekly`), each with `usedPercent` and `resetsAt`. Listing reads only the local quota cache and never invokes `agy`.

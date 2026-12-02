@@ -536,6 +536,10 @@ def _reset_time(value: str) -> str | None:
     return None
 
 
+def _format_utc_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @contextmanager
 def _sigint_to_child():
     """Let Ctrl-C reach only the child: quitting agy must not abort cswap."""
@@ -1091,9 +1095,15 @@ class AgyManager:
     def _by_email(self, accounts: list[AgyAccount], email: str | None) -> AgyAccount | None:
         return next((a for a in accounts if _same(a.email, email)), None)
 
-    def rows(self) -> list[dict]:
-        """One JSON-ready row per slot, with ``active`` read from the live login."""
-        reconciled = self.reconcile(skip_if_busy=True)
+    def rows(self, *, reconcile: bool = False) -> list[dict]:
+        """One JSON-ready row per slot, with ``active`` read from the live login.
+
+        Strictly read-only by default (``reconcile=False``) so periodic reads
+        (``cswap agy list --json``, menu bar snapshots, external usage plugins)
+        never rewrite the live login or bypass ``requireIdle``. Any drift is
+        reported via ``selected`` / ``reconcilePending``.
+        """
+        reconciled = self.reconcile(skip_if_busy=True) if reconcile else False
         accounts = self.accounts()
         live = self.live_email()
         drift = None if reconciled else self._selection_change(accounts)
@@ -1106,6 +1116,7 @@ class AgyManager:
             if pending_wanted is not None and a.number == pending_wanted.number:
                 row["selected"] = True
                 row["reconcilePending"] = True
+            row["usage"] = self.cached_usage_json(a)
             result.append(row)
         return result
 
@@ -1726,11 +1737,12 @@ class AgyManager:
                     self._reconcile_locked(self.accounts())
             attempted_at = time.time()
             account, email, rows = self._usage_locked()
+            fetched_at = time.time()
             if account is not None:
                 try:
                     with self._locked():
                         self._reconcile_locked(self.accounts())
-                        self._record_quota(account, rows)
+                        self._record_quota(account, rows, fetched_at=fetched_at)
                         self._write_quota_json(self._poll_path, attempted_at)
                 except (AgyError, OSError):
                     _logger.warning("Could not cache the agy quota reading")
@@ -1788,8 +1800,19 @@ class AgyManager:
     def _quota_path(self, account: AgyAccount) -> Path:
         return self._slot_dir(account.storage_number) / "quota.json"
 
-    def cached_quota(self, account: AgyAccount) -> list[QuotaRow]:
-        rows = self._read_quota_json(self._quota_path(account))
+    def cached_quota_entry(self, account: AgyAccount) -> tuple[list[QuotaRow], str | None]:
+        """Return cached Gemini quota rows and UTC ISO ``fetchedAt`` timestamp."""
+        path = self._quota_path(account)
+        raw = self._read_quota_json(path)
+        fetched_at: str | None = None
+        if isinstance(raw, dict):
+            rows = raw.get("rows")
+            if isinstance(raw.get("fetchedAt"), str):
+                fetched_at = _reset_time(raw["fetchedAt"])
+        elif isinstance(raw, list):
+            rows = raw
+        else:
+            return [], None
         result = []
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict):
@@ -1804,9 +1827,45 @@ class AgyManager:
                 result.append(QuotaRow(
                     "Gemini Models", limit, pct, _reset_time(reset) if isinstance(reset, str) else None
                 ))
-        return result
+        if not result:
+            return [], None
+        if fetched_at is None:
+            try:
+                mtime = path.stat().st_mtime
+                if mtime > 0:
+                    fetched_at = _format_utc_ts(mtime)
+            except OSError:
+                pass
+        return result, fetched_at
 
-    def _record_quota(self, account: AgyAccount, rows: list[QuotaRow]) -> None:
+    def cached_quota(self, account: AgyAccount) -> list[QuotaRow]:
+        rows, _ = self.cached_quota_entry(account)
+        return rows
+
+    def cached_usage_json(self, account: AgyAccount) -> dict | None:
+        """Cached Gemini 5-hour and weekly quota for ``cswap agy list --json``."""
+        rows, fetched_at = self.cached_quota_entry(account)
+        if not rows:
+            return None
+        by_limit = {row.limit: row for row in rows}
+        usage: dict = {"fetchedAt": fetched_at}
+        five_hour = by_limit.get("Five Hour Limit Remaining")
+        if five_hour is not None:
+            usage["fiveHour"] = {
+                "usedPercent": five_hour.used_percent,
+                "resetsAt": five_hour.resets_at,
+            }
+        weekly = by_limit.get("Weekly Limit Remaining")
+        if weekly is not None:
+            usage["weekly"] = {
+                "usedPercent": weekly.used_percent,
+                "resetsAt": weekly.resets_at,
+            }
+        return usage if ("fiveHour" in usage or "weekly" in usage) else None
+
+    def _record_quota(
+        self, account: AgyAccount, rows: list[QuotaRow], *, fetched_at: float | None = None
+    ) -> None:
         # Resolve again after the subprocess. A move keeps the same storage
         # directory, while deletion or replacement invalidates this observation.
         current = self._by_email(self.accounts(), account.email)
@@ -1814,16 +1873,21 @@ class AgyManager:
             current.storage_number, current.slot_id
         ) == (account.storage_number, account.slot_id):
             gemini = [row.to_json() for row in rows if row.group == "Gemini Models"]
-            self._write_quota_json(self._quota_path(current), gemini)
+            ts = time.time() if fetched_at is None else fetched_at
+            payload = {
+                "fetchedAt": _format_utc_ts(ts),
+                "rows": gemini,
+            }
+            self._write_quota_json(self._quota_path(current), payload)
 
     def auto_snapshot(
         self, *, now: float, interval: float, dry_run: bool, wait_idle: bool = False
-    ) -> tuple[AgyAccount | None, list[AgyAccount]]:
+    ) -> tuple[AgyAccount | None, list[AgyAccount], bool]:
         """Refresh only the managed live login, with one attempt per interval.
 
         Reserve before fetching so a failed subprocess or a restarted loop
         still backs off. The live lock spans the fetch. The store lock covers
-        only reservation and persistence.
+        only reservation and persistence. Returns ``(active, accounts, fetched)``.
         """
         if not dry_run:
             self._require_no_linux_keyring()
@@ -1832,24 +1896,24 @@ class AgyManager:
         active = self._by_email(accounts, self.live_email()) if accounts else None
         if dry_run:
             drift = self._selection_change(accounts) if accounts else None
-            return drift[0] if drift is not None else active, accounts
+            return drift[0] if drift is not None else active, accounts, False
         if active is None or not self._poll_due(now, interval):
-            return active, accounts
+            return active, accounts, False
         with self._live_locked():
             with self._locked():
                 accounts = self.accounts()
                 self._reconcile_locked(accounts, wait_idle=wait_idle)
                 active = self._by_email(accounts, self.live_email())
                 if active is None or not self._poll_due(now, interval):
-                    return active, accounts
+                    return active, accounts, False
                 self._write_quota_json(self._poll_path, now)
             checked, _, rows = self._usage_locked()
             with self._locked():
                 accounts = self.accounts()
                 self._reconcile_locked(accounts, wait_idle=wait_idle)
                 if checked is not None:
-                    self._record_quota(checked, rows)
-                return self._by_email(accounts, self.live_email()), accounts
+                    self._record_quota(checked, rows, fetched_at=now)
+                return self._by_email(accounts, self.live_email()), accounts, True
 
     def _poll_due(self, now: float, interval: float) -> bool:
         last = self._read_quota_json(self._poll_path)

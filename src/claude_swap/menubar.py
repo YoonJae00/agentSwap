@@ -1,16 +1,18 @@
 """macOS menu bar app for claude-swap (``cswap --menubar``).
 
-A thin GUI shell over ``ClaudeAccountSwitcher`` and the core auto-switch engine
-(``claude_swap.autoswitch``) — it never re-implements account, usage, or
-auto-switch logic. Usage for display comes from ``switcher.accounts_snapshot()``
-(backed by the shared usage store); auto-switching, when enabled, runs the same
-``AutoSwitchEngine`` the CLI's ``cswap auto`` drives, sharing
-``autoswitch_state.json`` and the ``autoswitch.*`` settings. The menu bar keeps
-only its own display preferences.
+A thin GUI shell over ``ClaudeAccountSwitcher``, ``AgyManager``, and the core
+auto-switch engines (``claude_swap.autoswitch``, ``claude_swap.agy_autoswitch``)
+— it never re-implements account, usage, or auto-switch logic. Claude usage for
+display comes from ``switcher.accounts_snapshot()`` (backed by the shared usage
+store) and agy usage comes from ``AgyManager``'s cached quota files;
+auto-switching, when enabled, runs the same engines ``cswap auto`` drives,
+sharing ``autoswitch_state.json``, ``autoswitch.*``, and ``agy.autoswitch.*``
+settings. The menu bar keeps only its own display preferences.
 
 Built on ``rumps`` (an optional extra, macOS only). The pure helpers below
-(settings, formatting, log parsing) are import-safe without rumps so they can be
-unit-tested in CI; ``rumps`` is imported lazily inside the app glue.
+(settings, formatting, section building, engine decisions, log parsing) are
+import-safe without rumps so they can be unit-tested in CI; ``rumps`` is
+imported lazily inside the app glue.
 """
 
 from __future__ import annotations
@@ -248,6 +250,105 @@ class EngineStoppedEvent:
         return self.error or "the engine loop ended on its own"
 
 
+@dataclass(frozen=True)
+class AgyEngineStoppedEvent:
+    """Queued by the menu bar's agy engine thread when its ``run_loop`` ends."""
+
+    kind: ClassVar[str] = "agy-engine-stopped"
+    engine: object
+    error: str | None = None
+
+    def human(self) -> str:
+        return self.error or "the agy engine loop ended on its own"
+
+
+@dataclass(frozen=True)
+class AgySwitchResultEvent:
+    """Queued by the background agy switch worker for main-thread notification."""
+
+    kind: ClassVar[str] = "agy-switch-result"
+    ok: bool
+    subtitle: str
+    message: str
+
+
+@dataclass(frozen=True)
+class QuitReadyEvent:
+    """Queued once off-main-thread shutdown waits complete so Quit runs cleanly."""
+
+    kind: ClassVar[str] = "quit-ready"
+
+
+# Bounded shutdown waits (run off the main/UI thread on Quit): give an in-flight
+# agy switch enough time to finish its Keychain/file write, and wait briefly
+# for an idle agy engine thread to unwind without freezing Quit or SIGTERMing
+# an in-flight `agy -p /quota` (which already runs in its own session).
+AGY_SWITCH_QUIT_TIMEOUT_S = 10.0
+AGY_ENGINE_QUIT_TIMEOUT_S = 2.0
+
+
+def wait_for_agy_shutdown(
+    switch_thread: threading.Thread | None,
+    engine_thread: threading.Thread | None,
+    *,
+    switch_timeout: float = AGY_SWITCH_QUIT_TIMEOUT_S,
+    engine_timeout: float = AGY_ENGINE_QUIT_TIMEOUT_S,
+) -> tuple[bool, bool]:
+    """Join in-flight agy worker threads with bounded timeouts.
+
+    Intended to run off the UI thread during Quit. Returns
+    ``(switch_finished, engine_finished)``.
+    """
+    switch_done = True
+    if switch_thread is not None and switch_thread.is_alive():
+        switch_thread.join(timeout=switch_timeout)
+        switch_done = not switch_thread.is_alive()
+    engine_done = True
+    if engine_thread is not None and engine_thread.is_alive():
+        engine_thread.join(timeout=engine_timeout)
+        engine_done = not engine_thread.is_alive()
+    return switch_done, engine_done
+
+
+@dataclass(frozen=True)
+class AgyMenuRow:
+    """One saved agy account row for the menu bar's agy section."""
+
+    number: int
+    email: str
+    active: bool
+    alias: str | None = None
+    disabled: bool = False
+    reconcile_pending: bool = False
+    usage: dict | None = None
+
+
+EMPTY_AGY_SNAPSHOT: dict = {
+    "accounts": [],
+    "active_number": None,
+    "active_usage": None,
+    "active_alias": None,
+}
+
+
+def should_run_agy_engine(*, menu_auto_enabled: bool, agy_auto_enabled: bool) -> bool:
+    """Whether the menu bar should host the ``AgyAutoSwitch`` background loop.
+
+    Requires both the menu bar's master auto-switch toggle and the shared
+    ``agy.autoswitch.enabled`` setting.
+    """
+    return bool(menu_auto_enabled and agy_auto_enabled)
+
+
+def toggle_agy_autoswitch_setting(backup_dir: Path) -> bool:
+    """Flip ``agy.autoswitch.enabled`` in core settings and return the new state."""
+    from claude_swap.settings import load_agy_autoswitch_settings, set_setting
+
+    new_value = not load_agy_autoswitch_settings(backup_dir).enabled
+    set_setting(backup_dir, "agy.autoswitch.enabled", "true" if new_value else "false")
+    return new_value
+
+
 def engine_exit_applies(current, stopped) -> bool:
     """Whether a stopped engine is the one the menu bar currently hosts.
 
@@ -267,6 +368,202 @@ def _age_text(seconds: float) -> str:
     if days < 1:
         return f"{hours}h {minutes % 60}m ago"
     return f"{days}d {hours % 24}h ago"
+
+
+def _iso_ts(value: str | None) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.timestamp() if parsed.tzinfo is not None else None
+
+
+def _agy_window_reset_passed(window: dict | None, now: float) -> bool:
+    if not isinstance(window, dict):
+        return False
+    ts = _iso_ts(window.get("resetsAt"))
+    return ts is not None and ts <= now
+
+
+def _agy_countdown(window: dict | None, now: float) -> str | None:
+    if not isinstance(window, dict):
+        return None
+    ra = window.get("resetsAt")
+    if not isinstance(ra, str):
+        return None
+    return _live_countdown({"resets_at": ra.replace("Z", "+00:00")}, now)
+
+
+def agy_usage_summary(usage: dict | None, now: float | None = None) -> str:
+    """One-line cached Gemini quota summary for an agy account row, with age."""
+    if not isinstance(usage, dict):
+        return "no cached usage"
+    if now is None:
+        now = time.time()
+    parts: list[str] = []
+    for key, label in (("fiveHour", "5h"), ("weekly", "7d")):
+        window = usage.get(key)
+        if not isinstance(window, dict):
+            continue
+        if _agy_window_reset_passed(window, now):
+            parts.append(f"{label} ?")
+            continue
+        pct = window.get("usedPercent")
+        if isinstance(pct, (int, float)):
+            seg = f"{label} {pct:.0f}%"
+            countdown = _agy_countdown(window, now)
+            if countdown:
+                seg += f" ({countdown})"
+            parts.append(seg)
+    if not parts:
+        return "no cached usage"
+    fetched_ts = _iso_ts(usage.get("fetchedAt"))
+    if fetched_ts is not None:
+        parts.append(f"read {_age_text(max(0.0, now - fetched_ts))}")
+    return " · ".join(parts)
+
+
+def format_agy_account_label(row: AgyMenuRow, now: float | None = None) -> str:
+    """Build one agy account row's menu label (mirrors Claude rows)."""
+    label = f"{row.alias}  ({row.email})" if row.alias else row.email
+    markers: list[str] = []
+    if row.disabled:
+        markers.append("(disabled)")
+    if row.reconcile_pending and not row.active:
+        markers.append("(selected; reconcile pending)")
+    marker = ("  " + " ".join(markers)) if markers else ""
+    return f"{row.number}  {label}{marker}  {agy_usage_summary(row.usage, now)}"
+
+
+def build_agy_section_entries(
+    agy_snapshot: dict,
+    *,
+    agy_auto_enabled: bool = False,
+    now: float | None = None,
+) -> list[dict]:
+    """Build pure descriptor rows for the menu's ``agy (Antigravity)`` section.
+
+    Returns an empty list when no agy accounts are saved and agy auto-switch
+    is off, keeping Claude-only menus uncluttered.
+    """
+    accounts: list[AgyMenuRow] = list(agy_snapshot.get("accounts") or [])
+    if not accounts and not agy_auto_enabled:
+        return []
+    entries: list[dict] = [{"kind": "header", "title": "agy (Antigravity)"}]
+    if not accounts:
+        entries.append({"kind": "empty", "title": "No saved agy accounts"})
+        return entries
+    for row in accounts:
+        entries.append(
+            {
+                "kind": "account",
+                "number": row.number,
+                "title": format_agy_account_label(row, now),
+                "active": row.active,
+            }
+        )
+    return entries
+
+
+def take_agy_snapshot(agy_manager) -> dict:
+    """Read saved agy accounts and cached quota without invoking ``agy`` or reconciling."""
+    raw_rows = agy_manager.rows(reconcile=False)
+    disabled_by_num = {a.number: a.disabled for a in agy_manager.accounts()}
+    accounts: list[AgyMenuRow] = []
+    active_number = None
+    active_usage = None
+    active_alias = None
+    for row in raw_rows:
+        item = AgyMenuRow(
+            number=row["number"],
+            email=row["email"],
+            active=bool(row.get("active")),
+            alias=row.get("alias"),
+            disabled=disabled_by_num.get(row["number"], False),
+            reconcile_pending=bool(row.get("reconcilePending")),
+            usage=row.get("usage"),
+        )
+        accounts.append(item)
+        if item.active:
+            active_number = item.number
+            active_usage = item.usage
+            active_alias = item.alias
+    return {
+        "accounts": accounts,
+        "active_number": active_number,
+        "active_usage": active_usage,
+        "active_alias": active_alias,
+    }
+
+
+def perform_agy_switch(
+    agy_manager, target_number: int, *, require_idle: bool = False
+) -> tuple[bool, str, str]:
+    """Run ``agy_manager.switch`` and return ``(ok, subtitle, message)``."""
+    try:
+        result = agy_manager.switch(str(target_number), wait_idle=require_idle)
+    except (ClaudeSwitchError, OSError) as exc:
+        return False, "agy switch failed", str(exc)
+    account = result["account"]
+    label = (
+        f"Account {account.number} [{account.alias}]"
+        if account.alias
+        else f"Account {account.number}"
+    )
+    if not result.get("changed"):
+        return True, f"agy already on {label}", "No switch needed."
+    warnings = [w for w in (result.get("warnings") or []) if w]
+    if warnings:
+        body = " ".join(warnings)
+        if "restart" not in body.lower():
+            body += " Restart existing agy sessions to ensure they use the selected login."
+    else:
+        body = "New sessions read the selected login. Restart existing agy sessions to apply immediately."
+    return True, f"agy switched to {label}", body
+
+
+def agy_event_notification(
+    event, surfaced_errors: dict, now: float
+) -> tuple[str, str, bool] | None:
+    """Map an agy engine event to ``(subtitle, body, should_refresh)`` or None."""
+    if getattr(event, "kind", None) != "agy-auto":
+        return None
+    status = getattr(event, "status", None)
+    if status == "switched":
+        return "agy auto-switched", event.human(), True
+    if status == "error":
+        if should_surface_engine_error(event, surfaced_errors, now):
+            return "agy auto-switch error", event.human(), False
+        return None
+    if status in ("blocked", "pending") and getattr(event, "exhausted", False):
+        if should_surface_engine_error(event, surfaced_errors, now):
+            return "agy quota exhausted", event.human(), False
+        return None
+    return None
+
+
+def _agy_title_figures(
+    agy_usage: dict | None, title_pct: str, now: float
+) -> list[str]:
+    """Compact Gemini figures for the menu-bar title matching ``title_pct``."""
+    if not isinstance(agy_usage, dict) or title_pct == "off":
+        return []
+    figures: list[str] = []
+    for key, shown_in in (("fiveHour", ("5h", "both")), ("weekly", ("7d", "both"))):
+        if title_pct not in shown_in:
+            continue
+        window = agy_usage.get(key)
+        if not isinstance(window, dict):
+            continue
+        if _agy_window_reset_passed(window, now):
+            figures.append("?")
+            continue
+        pct = window.get("usedPercent")
+        if isinstance(pct, (int, float)):
+            figures.append(f"{pct:.0f}%")
+    return figures
 
 
 def active_usage_age(snapshot: dict, now: float | None = None) -> float | None:
@@ -290,6 +587,8 @@ def health_label(
     engine_running: bool,
     usage_age: float | None,
     refresh_interval: int,
+    agy_auto_enabled: bool | None = None,
+    agy_engine_running: bool = False,
 ) -> tuple[str, bool]:
     """The menu's first row: ``(label, attention)``.
 
@@ -299,7 +598,8 @@ def health_label(
     names the first three and dates the fourth from the active account's last
     reading (:func:`active_usage_age`); ``attention`` is True for the state
     that needs a click, so the caller can wire a restart to the row and flag
-    the title.
+    the title. When ``agy_auto_enabled`` is supplied, also appends the agy
+    auto-switch state.
     """
     if not auto_enabled:
         status, attention = "Auto-switch off", False
@@ -314,7 +614,17 @@ def health_label(
         usage = f"usage stale, read {_age_text(usage_age)}"
     else:
         usage = f"usage read {_age_text(usage_age)}"
-    return f"{status} · {usage}", attention
+    parts = [status, usage]
+    if agy_auto_enabled is not None:
+        if should_run_agy_engine(menu_auto_enabled=auto_enabled, agy_auto_enabled=agy_auto_enabled):
+            if agy_engine_running:
+                parts.append("agy auto-switch on")
+            else:
+                parts.append("⚠ agy auto-switch stopped")
+                attention = True
+        else:
+            parts.append("agy auto-switch off")
+    return " · ".join(parts), attention
 
 
 def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
@@ -447,17 +757,23 @@ def format_title(
     alias: str | None = None,
     *,
     attention: bool = False,
+    agy_usage: dict | None = None,
 ) -> str:
     """Build the menu-bar title from the active account and settings.
 
     ``attention`` prefixes a warning sign: auto-switch is enabled but not
-    running, which the closed menu would otherwise never show.
+    running, which the closed menu would otherwise never show. When
+    ``agy_usage`` carries cached Gemini windows and ``title_pct != "off"``,
+    appends a compact ``agy 8%/21%`` (or single-window) segment.
     """
     icon = f"⚠ {ICON}" if attention else ICON
-    if active_email is None:
-        return icon
     if now is None:
         now = time.time()
+    agy_figs = _agy_title_figures(agy_usage, settings.title_pct, now)
+    if active_email is None:
+        if agy_figs:
+            return f"{icon} agy {'/'.join(agy_figs)}"
+        return icon
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
@@ -476,6 +792,8 @@ def format_title(
             figure = _title_figure(window, now)
             if figure is not None and window.get("name"):
                 segments.append(f"{window['name']} {figure}")
+    if agy_figs:
+        segments.append(f"agy {'/'.join(agy_figs)}")
     if not segments:
         return icon
     return f"{icon} " + " · ".join(segments)
@@ -766,8 +1084,15 @@ def run(switcher) -> int:
         AppKit.NSApplicationActivationPolicyAccessory
     )
 
+    from claude_swap.agy import AgyManager
+    from claude_swap.agy_autoswitch import AgyAutoSwitch
     from claude_swap.autoswitch import AutoSwitchEngine
-    from claude_swap.settings import load_settings, set_setting
+    from claude_swap.settings import (
+        load_agy_autoswitch_settings,
+        load_settings,
+        set_setting,
+        settings_stamp,
+    )
     from claude_swap.snapshot_source import SnapshotSource
 
     settings_path = switcher.backup_dir / "menubar_settings.json"
@@ -785,21 +1110,36 @@ def run(switcher) -> int:
             # rate-limit edge. Reused across refreshes to hold its pacing state.
             self._snapshot_source = SnapshotSource(switcher)
             self.snapshot = dict(EMPTY_SNAPSHOT)
+            self._agy_manager = AgyManager(
+                backup_dir=switcher.backup_dir / "agy", home=Path.home()
+            )
+            self.agy_snapshot = dict(EMPTY_AGY_SNAPSHOT)
             self._dirty = False
             self._snapshot_at = 0.0
             self._refreshing = False
+            self._agy_refreshing = False
+            self._agy_switching = False
+            self._agy_switch_thread: threading.Thread | None = None
+            self._quitting = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
+            self._settings_stamp = settings_stamp(switcher.backup_dir)
+            self._agy_auto_enabled_cached = self._read_agy_auto_enabled()
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
-            # Auto-switch engine (the same one `cswap auto` runs), hosted in a
-            # background thread while enabled.
+            # Auto-switch engines (the same ones `cswap auto` runs), hosted in
+            # separate background threads while enabled.
             self._engine = None
-            # Why the engine is not running although auto-switch is enabled:
+            self._agy_engine = None
+            self._agy_stop: threading.Event | None = None
+            self._agy_thread: threading.Thread | None = None
+            # Why an engine is not running although auto-switch is enabled:
             # a failed start or a thread that died. Shown in the health row.
             self._engine_failure: str | None = None
+            self._agy_engine_failure: str | None = None
             self._engine_events: list = []
             self._event_lock = threading.Lock()
             self._engine_errors_surfaced: dict[str, float] = {}
+            self._agy_errors_surfaced: dict[str, float] = {}
             self._health_item = None
             self._health_attention = False
             self.rebuild_menu()
@@ -812,6 +1152,7 @@ def run(switcher) -> int:
             self.refresh_async()  # first display fetch
             if self.settings.auto_switch_enabled:
                 self._start_engine()
+                self._sync_agy_engine()
 
         # ---- display refresh plumbing ----------------------------------------
         def refresh_async(self, full=False):
@@ -828,6 +1169,14 @@ def run(switcher) -> int:
             # store-only; an explicit Refresh now (full=True) still runs a
             # store-governed pass.
             try:
+                agy_snap = None
+                try:
+                    agy_snap = take_agy_snapshot(self._agy_manager)
+                except Exception:
+                    self.switcher._logger.debug("menubar agy snapshot failed", exc_info=True)
+                if agy_snap is not None:
+                    self.agy_snapshot = agy_snap
+                    self._dirty = True
                 try:
                     snap, store_only = _take_worker_snapshot(
                         self._snapshot_source,
@@ -844,8 +1193,30 @@ def run(switcher) -> int:
                 self._dirty = True  # picked up by on_sync_tick on the main thread
                 if store_only:
                     self._snapshot_source.refresh_plans()
+                if full and self.agy_snapshot.get("active_number") is not None:
+                    self._refresh_agy_usage_async()
             finally:
                 self._refreshing = False
+
+        def _refresh_agy_usage_async(self):
+            if self._agy_refreshing:
+                return
+            self._agy_refreshing = True
+            threading.Thread(target=self._agy_usage_worker, daemon=True).start()
+
+        def _agy_usage_worker(self):
+            try:
+                try:
+                    self._agy_manager.usage()
+                except Exception:
+                    self.switcher._logger.debug("menubar agy usage refresh failed", exc_info=True)
+                try:
+                    self.agy_snapshot = take_agy_snapshot(self._agy_manager)
+                    self._dirty = True
+                except Exception:
+                    self.switcher._logger.debug("menubar agy snapshot reload failed", exc_info=True)
+            finally:
+                self._agy_refreshing = False
 
         def _log_usage(self, snap):
             """Log each account's session/weekly limits when they change.
@@ -870,6 +1241,7 @@ def run(switcher) -> int:
             self.refresh_async()
 
         def on_sync_tick(self, _timer):
+            self._detect_settings_change()
             if self._dirty:
                 self._dirty = False
                 self.rebuild_menu()
@@ -877,12 +1249,35 @@ def run(switcher) -> int:
             self._drain_engine_events()
             self._refresh_health_row()
 
+        def _read_agy_auto_enabled(self) -> bool:
+            try:
+                return load_agy_autoswitch_settings(self.switcher.backup_dir).enabled
+            except Exception:
+                return False
+
+        def _agy_auto_enabled(self) -> bool:
+            return self._agy_auto_enabled_cached
+
+        def _detect_settings_change(self):
+            try:
+                stamp = settings_stamp(self.switcher.backup_dir)
+            except OSError:
+                return
+            if stamp == self._settings_stamp:
+                return
+            self._settings_stamp = stamp
+            self._agy_auto_enabled_cached = self._read_agy_auto_enabled()
+            self._sync_agy_engine()
+            self._dirty = True
+
         def _health(self):
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
                 usage_age=active_usage_age(self.snapshot),
                 refresh_interval=self.settings.refresh_interval,
+                agy_auto_enabled=self._agy_auto_enabled(),
+                agy_engine_running=self._agy_engine is not None,
             )
 
         def _refresh_health_row(self):
@@ -970,6 +1365,72 @@ def run(switcher) -> int:
                 self._stop_engine()
                 self._start_engine()
 
+        def _sync_agy_engine(self):
+            try:
+                agy_settings = load_agy_autoswitch_settings(self.switcher.backup_dir)
+            except Exception as e:
+                self.switcher._logger.warning("could not read agy auto-switch settings: %s", e)
+                return
+            want = should_run_agy_engine(
+                menu_auto_enabled=self.settings.auto_switch_enabled,
+                agy_auto_enabled=agy_settings.enabled,
+            )
+            if want and self._agy_engine is None:
+                self._start_agy_engine(agy_settings)
+            elif not want and self._agy_engine is not None:
+                self._stop_agy_engine()
+
+        def _start_agy_engine(self, agy_settings):
+            """Run AgyAutoSwitch in its own thread beside the Claude engine."""
+            if self._agy_engine is not None:
+                return
+            try:
+                engine = AgyAutoSwitch(
+                    self._agy_manager,
+                    agy_settings,
+                    dry_run=False,
+                    backup_root=self.switcher.backup_dir,
+                )
+            except Exception as e:
+                self.switcher._logger.warning("agy auto-switch engine failed to start: %s", e)
+                rumps.notification("claude-swap", "agy auto-switch failed to start", str(e))
+                self._agy_engine_failure = str(e)
+                self._dirty = True
+                return
+            stop_event = threading.Event()
+            thread = threading.Thread(
+                target=self._run_agy_engine,
+                args=(engine, stop_event),
+                name="cswap-menubar-agy-auto",
+                daemon=True,
+            )
+            self._agy_engine = engine
+            self._agy_stop = stop_event
+            self._agy_thread = thread
+            self._agy_engine_failure = None
+            thread.start()
+
+        def _run_agy_engine(self, engine, stop_event):
+            error = None
+            try:
+                engine.run_loop(stop_event, self._on_engine_event)
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                self.switcher._logger.debug("agy auto-switch engine crashed", exc_info=True)
+            finally:
+                self._on_engine_event(AgyEngineStoppedEvent(engine, error))
+
+        def _stop_agy_engine(self) -> threading.Thread | None:
+            stop_event = self._agy_stop
+            thread = self._agy_thread
+            self._agy_engine = None
+            self._agy_stop = None
+            self._agy_thread = None
+            self._agy_engine_failure = None
+            if stop_event is not None:
+                stop_event.set()
+            return thread
+
         def _on_engine_event(self, event):
             # Runs on the engine thread; must not raise. Queue for the main
             # thread, which surfaces notifications and reacts on the sync tick.
@@ -1001,6 +1462,41 @@ def run(switcher) -> int:
                     ):
                         self.switcher._logger.warning("auto-switch %s", ev.human())
                         rumps.notification("claude-swap", "Auto-switch error", ev.human())
+                elif ev.kind == "agy-poll":
+                    self.refresh_async()  # pick up newly cached agy quota
+                elif ev.kind == "agy-auto":
+                    notice = agy_event_notification(
+                        ev, self._agy_errors_surfaced, time.monotonic()
+                    )
+                    if notice is not None:
+                        subtitle, body, should_refresh = notice
+                        if getattr(ev, "status", None) == "error":
+                            self.switcher._logger.warning("agy auto-switch %s", body)
+                        rumps.notification("claude-swap", subtitle, body)
+                        if should_refresh:
+                            self.refresh_async()
+                elif ev.kind == "agy-switch-result":
+                    rumps.notification("claude-swap", ev.subtitle, ev.message)
+                    self.refresh_async()
+                elif ev.kind == "quit-ready":
+                    rumps.quit_application()
+                    return
+                elif ev.kind == "agy-engine-stopped":
+                    if engine_exit_applies(self._agy_engine, ev.engine):
+                        self._agy_engine = None
+                        self._agy_stop = None
+                        self._agy_thread = None
+                        self._agy_engine_failure = ev.human()
+                        self.switcher._logger.warning(
+                            "agy auto-switch stopped (%s); open the menu to restart it",
+                            self._agy_engine_failure,
+                        )
+                        rumps.notification(
+                            "claude-swap",
+                            "agy auto-switch stopped",
+                            f"{self._agy_engine_failure}. Open the menu to restart it.",
+                        )
+                        self.rebuild_menu()
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us
                     # stopping it. Before this the reference stayed set: the
@@ -1039,6 +1535,7 @@ def run(switcher) -> int:
                 self.settings,
                 alias=self.snapshot.get("active_alias"),
                 attention=attention,
+                agy_usage=self.agy_snapshot.get("active_usage"),
             )
             # Stop a rumps memory leak: rumps registers each menu item's callback
             # in the process-global NSApp._ns_to_py_and_callback, but Menu.clear()
@@ -1080,17 +1577,38 @@ def run(switcher) -> int:
             if not account_items:
                 account_items.append(rumps.MenuItem("No managed accounts", callback=None))
 
+            agy_items = []
+            agy_entries = build_agy_section_entries(
+                self.agy_snapshot, agy_auto_enabled=self._agy_auto_enabled()
+            )
+            if agy_entries:
+                agy_items.append(None)
+                for entry in agy_entries:
+                    if entry["kind"] == "account":
+                        item = rumps.MenuItem(
+                            entry["title"],
+                            callback=self._make_agy_switch_to(entry["number"]),
+                        )
+                        item.state = 1 if entry["active"] else 0
+                        agy_items.append(item)
+                    else:
+                        agy_items.append(rumps.MenuItem(entry["title"], callback=None))
+
             health_item = rumps.MenuItem(
                 health, callback=self.on_restart_engine if attention else None
             )
-            if attention and self._engine_failure:
-                _set_tooltip(health_item, self._engine_failure)
+            failure_tip = " · ".join(
+                msg for msg in (self._engine_failure, self._agy_engine_failure) if msg
+            )
+            if attention and failure_tip:
+                _set_tooltip(health_item, failure_tip)
             self._health_item = health_item
 
             self.menu = [
                 health_item,
                 None,
                 *account_items,
+                *agy_items,
                 None,
                 rumps.MenuItem("Rotate to next", callback=self._switch(None)),
                 rumps.MenuItem("Switch to best", callback=self._switch("best")),
@@ -1198,6 +1716,12 @@ def run(switcher) -> int:
             auto_item.state = 1 if self.settings.auto_switch_enabled else 0
             menu.add(auto_item)
 
+            agy_auto_item = rumps.MenuItem(
+                "Auto-switch agy", callback=self.on_toggle_agy_autoswitch
+            )
+            agy_auto_item.state = 1 if self._agy_auto_enabled() else 0
+            menu.add(agy_auto_item)
+
             threshold_menu = rumps.MenuItem("Auto-switch threshold")
             current = self._threshold()
             for pct in AUTO_THRESHOLD_CHOICES:
@@ -1243,6 +1767,34 @@ def run(switcher) -> int:
                     self._notify_switched()
                     self.refresh_async()
             return cb
+
+        def _make_agy_switch_to(self, num):
+            def cb(_sender):
+                if self._agy_switching or self._quitting:
+                    return
+                self._agy_switching = True
+                thread = threading.Thread(
+                    target=self._agy_switch_worker, args=(num,), daemon=True
+                )
+                self._agy_switch_thread = thread
+                thread.start()
+            return cb
+
+        def _agy_switch_worker(self, num):
+            try:
+                try:
+                    require_idle = load_agy_autoswitch_settings(
+                        self.switcher.backup_dir
+                    ).require_idle
+                except Exception:
+                    require_idle = False
+                ok, subtitle, message = perform_agy_switch(
+                    self._agy_manager, num, require_idle=require_idle
+                )
+                self._on_engine_event(AgySwitchResultEvent(ok, subtitle, message))
+            finally:
+                self._agy_switch_thread = None
+                self._agy_switching = False
 
         def _switch(self, strategy):
             def cb(_sender):
@@ -1353,8 +1905,35 @@ def run(switcher) -> int:
             self.refresh_async(full=True)  # explicit user refresh → full pass
 
         def on_quit(self, _sender):
+            if self._quitting:
+                return
+            self._quitting = True
+            self.refresh_timer.stop()
             self._stop_engine()
-            rumps.quit_application()
+            agy_thread = self._stop_agy_engine()
+            switch_thread = self._agy_switch_thread
+            has_inflight = (
+                (switch_thread is not None and switch_thread.is_alive())
+                or (agy_thread is not None and agy_thread.is_alive())
+            )
+            if not has_inflight:
+                rumps.quit_application()
+                return
+            # Finish bounded joins off the main/UI thread so an in-flight agy
+            # switch completes its Keychain/file write without freezing AppKit
+            # or SIGTERMing an in-flight `agy -p /quota`.
+            threading.Thread(
+                target=self._finish_quit,
+                args=(switch_thread, agy_thread),
+                name="cswap-menubar-quit",
+                daemon=True,
+            ).start()
+
+        def _finish_quit(self, switch_thread, agy_thread):
+            try:
+                wait_for_agy_shutdown(switch_thread, agy_thread)
+            finally:
+                self._on_engine_event(QuitReadyEvent())
 
         def on_toggle_name(self, _sender):
             self.settings.show_account_name = not self.settings.show_account_name
@@ -1402,14 +1981,32 @@ def run(switcher) -> int:
             self.settings.save(settings_path)
             if self.settings.auto_switch_enabled:
                 self._start_engine()
+                self._sync_agy_engine()
             else:
                 self._stop_engine()
+                self._stop_agy_engine()
+            self.rebuild_menu()
+
+        def on_toggle_agy_autoswitch(self, _sender):
+            try:
+                new_value = toggle_agy_autoswitch_setting(self.switcher.backup_dir)
+                self._settings_stamp = settings_stamp(self.switcher.backup_dir)
+                self._agy_auto_enabled_cached = new_value
+            except Exception as e:
+                rumps.alert(
+                    title="claude-swap", message=f"Couldn't change Auto-switch agy: {e}"
+                )
+                return
+            self._sync_agy_engine()
             self.rebuild_menu()
 
         def on_restart_engine(self, _sender):
             # The health row's click while auto-switch is enabled but not running.
             self._engine_failure = None
-            self._start_engine()
+            self._agy_engine_failure = None
+            if self.settings.auto_switch_enabled and self._engine is None:
+                self._start_engine()
+            self._sync_agy_engine()
             self.rebuild_menu()
 
         def _make_threshold(self, pct):
