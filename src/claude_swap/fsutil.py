@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # Windows error codes that usually mean "someone else has the file open right
@@ -70,6 +71,7 @@ def replace_with_retry(
     *,
     attempts: int = 10,
     initial_delay: float = 0.002,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """``os.replace``, retried past transient Windows sharing failures.
 
@@ -89,6 +91,8 @@ def replace_with_retry(
         raise ValueError("attempts must be >= 1")
     delay = initial_delay
     for attempt in range(attempts):
+        if before_replace is not None:
+            before_replace()
         try:
             os.replace(src, dst)
             return
@@ -114,6 +118,20 @@ _FSYNC_UNSUPPORTED = frozenset(
     )
     if code is not None
 )
+
+
+def sync_directory(path: Path) -> None:
+    """Flush directory entries where supported."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in _FSYNC_UNSUPPORTED:
+            raise
+    finally:
+        os.close(fd)
 
 
 # ``os.path.ALLOW_MISSING`` (3.12.11 / 3.13.4 and later) resolves a symlink
@@ -160,6 +178,7 @@ def atomic_write_bytes(
     *,
     mode: int = 0o600,
     follow_symlinks: bool = True,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Publish ``data`` at ``path`` by temp file + rename.
 
@@ -177,6 +196,9 @@ def atomic_write_bytes(
     for a destination the user typed, such as an export file under ``/tmp``,
     where a link planted by someone else must not redirect the write: the
     rename then replaces the link itself.
+
+    A caller can revalidate its snapshot with ``before_replace``, after the
+    temp file is complete and immediately before each rename attempt.
 
     Precisely what is promised: a failure before the rename leaves the
     destination exactly as it was and removes the temp; no further ordinary
@@ -222,7 +244,10 @@ def atomic_write_bytes(
                 raise
         os.close(fd)
         fd = -1
-        replace_with_retry(tmp, target)
+        if before_replace is None:
+            replace_with_retry(tmp, target)
+        else:
+            replace_with_retry(tmp, target, before_replace=before_replace)
     except BaseException:
         if fd >= 0:
             try:

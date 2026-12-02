@@ -300,7 +300,7 @@ class TestMigrateLegacyBackupDir:
     def test_resumes_after_interrupted_move(self, isolated_home: Path):
         """Flag present + legacy still there = previous run was interrupted.
 
-        Discard any partial target and retry the move.
+        Discard a cache-only target and retry the move.
         """
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
@@ -308,14 +308,14 @@ class TestMigrateLegacyBackupDir:
 
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
-        (target / "stale-partial.json").write_text("garbage")
+        (target / "cache").mkdir()
         flag = target.parent / f".{target.name}.migrating"
         flag.touch()
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
         assert not flag.exists()
-        assert not (target / "stale-partial.json").exists()
+        assert not (target / "cache").exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
 
     def test_cleans_stale_flag_after_completed_move(self, isolated_home: Path):
@@ -402,13 +402,18 @@ class TestMigrateLegacyBackupDir:
         assert (target / first).read_bytes() == b"first fake login"
         assert (target / second).read_bytes() == b"second fake login"
 
-    def test_blank_phase_keeps_destination_with_claude_credentials(self, isolated_home):
+    @pytest.mark.parametrize("relative", [
+        "credentials/.creds-1-fake@example.com.enc",
+        "sessions/1-fake/.credentials.json",
+        "sequence.json",
+    ])
+    def test_blank_phase_keeps_meaningful_destination(self, isolated_home, relative):
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_bytes(b"partial legacy")
         target = isolated_home / "xdg" / "claude-swap"
-        token = target / "credentials" / ".creds-1-fake@example.com.enc"
-        token.parent.mkdir(parents=True)
+        token = target / relative
+        token.parent.mkdir(parents=True, exist_ok=True)
         token.write_bytes(b"only fake credential copy")
         (target.parent / f".{target.name}.migrating").touch()
         with pytest.raises(MigrationError, match="Both backups were kept"):
@@ -469,3 +474,36 @@ class TestMigrateLegacyBackupDir:
             assert migrate_legacy_backup_dir(target) is True
         assert (target / "sequence.json").read_bytes() == b"fake roster"
         assert not legacy.exists()
+
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
+    def test_cross_device_copies_inside_private_directory(self, isolated_home, monkeypatch):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        target = isolated_home / "xdg" / "claude-swap"
+        legacy.mkdir(mode=0o755)
+        (legacy / "secret").write_bytes(b"fake login")
+        (legacy / "secret").chmod(0o600)
+        rename = os.rename
+        copyfile = shutil.copyfile
+
+        def cross_device(src, dst, *args, **kwargs):
+            if Path(src) == legacy:
+                raise OSError(errno.EXDEV, "different filesystem")
+            return rename(src, dst, *args, **kwargs)
+
+        def inspect_copy(src, dst, *args, **kwargs):
+            result = copyfile(src, dst, *args, **kwargs)
+            # copy2 has written bytes and has yet to copy the source mode.
+            ancestors = (p for p in Path(dst).parents if p != target.parent and target.parent in p.parents)
+            assert any(p.stat().st_mode & 0o777 == 0o700 for p in ancestors)
+            return result
+
+        monkeypatch.setattr(os, "rename", cross_device)
+        monkeypatch.setattr(shutil, "copyfile", inspect_copy)
+        previous_umask = os.umask(0o022)
+        try:
+            assert migrate_legacy_backup_dir(target) is True
+        finally:
+            os.umask(previous_umask)
+        assert (target / "secret").stat().st_mode & 0o777 == 0o600
+        assert sorted(path.name for path in target.parent.iterdir() if path.is_dir()) == [target.name]

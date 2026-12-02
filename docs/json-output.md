@@ -50,3 +50,5 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 ## `cswap auto --json`
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
+
+With agy auto-switch enabled, `agy-auto` events include `provider: "agy"`, `status` (`pending`, `blocked`, `switched`, `dry-run` or `error`), `message`, `active` and `target` slot numbers (nullable), the boolean `exhausted`, and a `warnings` array.

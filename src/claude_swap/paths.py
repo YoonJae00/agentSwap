@@ -169,19 +169,19 @@ _THROWAWAY_NAMES = {"cache"}
 _THROWAWAY_PREFIXES = ("claude-swap.log",)
 
 
+def _is_throwaway(entry: Path) -> bool:
+    return entry.name in _THROWAWAY_NAMES or (
+        entry.name.startswith(_THROWAWAY_PREFIXES) and not entry.is_dir()
+    )
+
+
 def _target_has_meaningful_data(target: Path) -> bool:
     """Return True if target contains anything beyond throwaway artifacts."""
     try:
         entries = list(target.iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return False
-    for entry in entries:
-        if entry.name in _THROWAWAY_NAMES:
-            continue
-        if any(entry.name.startswith(p) for p in _THROWAWAY_PREFIXES):
-            continue
-        return True
-    return False
+    return any(not _is_throwaway(entry) for entry in entries)
 
 
 def _wipe_throwaway_artifacts(target: Path) -> None:
@@ -191,6 +191,8 @@ def _wipe_throwaway_artifacts(target: Path) -> None:
     except (FileNotFoundError, NotADirectoryError):
         return
     for entry in entries:
+        if not _is_throwaway(entry):
+            continue
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
         else:
@@ -204,20 +206,21 @@ def migration_flag_for(target: Path) -> Path:
 
 
 _VERIFIED_COPY = b"verified-copy\n"
+_PRIVATE_VERIFIED_COPY = b"verified-private-copy\n"
 
 
 def migrate_legacy_backup_dir(target: Path) -> bool:
     """Move the legacy backup directory to ``target`` if needed.
 
     A sibling lock serializes moves. A same-filesystem move is a rename.
-    Across filesystems, copy to a sibling directory, verify it against the
-    source, then record that it is ready and rename it onto the destination.
+    Across filesystems, stage and verify the copy inside a private directory
+    beside the destination, then record that it is ready and publish it.
     After publication, the phase file directs retries to finish source cleanup
     and preserve the published copy.
 
     An empty phase file can also come from a move without a verified copy.
-    Preserve destination slot data in that ambiguous state. Without a phase
-    file, a destination holding anything beyond caches and logs is a collision.
+    Preserve both backups whenever the destination contains data beyond caches
+    and logs and there is no verified phase.
     Returns True when this call moves data or finishes source cleanup.
     """
     legacy = get_legacy_backup_root()
@@ -246,23 +249,24 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
 
 def _migrate_pending_legacy(legacy: Path, target: Path, flag: Path) -> bool:
     staged = flag.with_suffix(".migration-copy")
-    if flag.exists() and flag.read_bytes() == _VERIFIED_COPY:
+    private = flag.with_suffix(".migration-private")
+    phase = flag.read_bytes() if flag.exists() else None
+    if phase == _VERIFIED_COPY:
         return _finish_cross_device_move(legacy, target, staged, flag)
+    if phase == _PRIVATE_VERIFIED_COPY:
+        return _finish_cross_device_move(legacy, target, private / "backup", flag, private)
 
     if not legacy.exists():
         flag.unlink(missing_ok=True)
         return False
 
-    if flag.exists():
-        if any(os.path.lexists(target / name) for name in ("agy", "configs", "credentials")):
-            raise MigrationError(
-                f"Interrupted migration from {legacy} found account data in {target}. "
-                "Both backups were kept for recovery."
-            )
-        if target.exists():
-            shutil.rmtree(target)
-    elif target.exists():
+    if target.exists():
         if _target_has_meaningful_data(target):
+            if phase is not None:
+                raise MigrationError(
+                    f"Interrupted migration from {legacy} found data in {target}. "
+                    "Both backups were kept for recovery."
+                )
             raise MigrationError(
                 f"Both legacy ({legacy}) and new ({target}) backup paths exist. "
                 f"Refusing to merge or overwrite — inspect both and remove the "
@@ -272,17 +276,23 @@ def _migrate_pending_legacy(legacy: Path, target: Path, flag: Path) -> bool:
 
     target.parent.mkdir(parents=True, exist_ok=True)
     flag.touch()
-    if os.path.lexists(staged):
-        shutil.rmtree(staged)
+    for scratch in (staged, private):
+        if os.path.lexists(scratch):
+            shutil.rmtree(scratch)
     try:
         legacy.rename(target)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-        shutil.copytree(legacy, staged, symlinks=True)
-        _verify_backup_copy(legacy, staged)
-        atomic_write_bytes(flag, _VERIFIED_COPY)
-        return _finish_cross_device_move(legacy, target, staged, flag)
+        private.mkdir(mode=0o700)
+        if os.name != "nt":
+            private.chmod(0o700)
+        copy = private / "backup"
+        shutil.copytree(legacy, copy, symlinks=True)
+        _verify_backup_copy(legacy, copy)
+        _sync_migration_directory(private)
+        atomic_write_bytes(flag, _PRIVATE_VERIFIED_COPY)
+        return _finish_cross_device_move(legacy, target, copy, flag, private)
     flag.unlink()
     return True
 
@@ -320,7 +330,11 @@ def _sync_migration_directory(path: Path) -> None:
             os.close(fd)
 
 
-def _finish_cross_device_move(legacy: Path, target: Path, staged: Path, flag: Path) -> bool:
+def _finish_cross_device_move(
+    legacy: Path, target: Path, staged: Path, flag: Path, private: Path | None = None
+) -> bool:
+    if private is not None and private.is_symlink():
+        raise MigrationError("Unexpected staging path during migration. Both backups were kept.")
     publish = os.path.lexists(staged)
     if publish:
         if os.path.lexists(target) or staged.is_symlink() or not staged.is_dir():
@@ -331,6 +345,9 @@ def _finish_cross_device_move(legacy: Path, target: Path, staged: Path, flag: Pa
 
     # Make the publication and its phase durable before deleting anything.
     _sync_migration_directory(target.parent)
+    if private is not None and private.exists():
+        private.rmdir()
+        _sync_migration_directory(target.parent)
     cleanup = os.path.lexists(legacy)
     if cleanup:
         if legacy.is_symlink():

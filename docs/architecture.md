@@ -27,6 +27,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `agy.py`: `AgyManager`, behind `cswap agy`. Slots, switch and quota reading for the Antigravity CLI. It shares backup-root migration with Claude Code and coordinates its own locks with `purge`.
+- `agy_autoswitch.py`: `AgyAutoSwitch`. Evaluates cached Gemini windows, ranks saved agy accounts and reports through auto-switch events.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 
 **Storage and platform.** Leaf modules that the core calls.
@@ -65,7 +66,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
-| `agy/` | `agy.py` | The agy slots (`accounts.json`, `slots/<num>/`) and scratch sign-in homes |
+| `agy/` | `agy.py` | The agy slot index, selected slot identity, per-account token and quota storage, quota attempt timestamp and scratch sign-in homes |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
 
 ## Flows that cross modules
@@ -96,6 +97,8 @@ Read next: the module docstring of `claude_locks.py`, and the docstring of `_cla
 
 agy uses separate sign-in, live profile, and store locks, in that order when nested. The sign-in lock protects scratch profile lifetime. The live profile lock keeps quota collection and credential writes from overlapping across backup roots. The store lock covers local I/O only. Purge takes the sign-in and store locks, which sit beside the backup root and keep their identity across runs.
 
+agy records the selected account before publishing the live login. A later agy command or auto tick can preserve a displaced login in its owning slot and reapply the selection. External agy processes do not take the cswap locks.
+
 ### Token refresh
 
 A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile.
@@ -123,6 +126,8 @@ Read next: the module docstring of `signin.py`, and the docstring of `login_acco
 ### Auto-switch
 
 `AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
+
+In `cswap auto` loop mode, `AgyAutoSwitch` runs in its own thread beside `AutoSwitchEngine`, reloading `agy.autoswitch.*` settings when `settings.json` changes so neither provider blocks the other. `AgyManager` reserves the live quota attempt before running agy with the live profile lock held, and stores the result under the account's storage directory. The agy engine decides from those readings and passes the expected account identities to the regular switch path.
 
 Read next: the module docstring of `autoswitch.py`. The rules as users see them are in [auto-switch.md](auto-switch.md).
 
