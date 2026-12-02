@@ -84,6 +84,7 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 - 현재 저장 계정만 `agy -p /quota`로 조회합니다. `agy.autoswitch.intervalSeconds`는 자동 조회 시도 간격이며 기본값과 최솟값은 300초입니다. 실패한 시도도 간격에 포함됩니다. 수동 `cswap agy usage`에서 성공한 조회도 캐시에 반영합니다.
 - `cswap auto` 시작 시 agy 자동 전환 활성 여부와 임계치·간격(또는 활성화 방법)을 한 줄로 출력합니다. 새 사용량을 조회할 때마다 이메일 없이 슬롯 번호·별칭 기준으로 활성 계정과 다른 저장 계정의 캐시된 사용량(`agy Account N [alias]: 5h ... · 7d ... used (switch at ...) | others: ...`) 및 미전환 사유(`agy no switch: below-threshold (...)`)를 출력하며, 조회 간격 사이의 중복 출력은 억제합니다. `--json` 모드에서는 `agy-poll`, `agy-no-switch`, `agy-auto` 이벤트를 JSONL로 출력합니다.
 - `cswap agy list`와 `cswap agy list --json`은 비활성 계정에 대해 `agy`를 실행하지 않고 캐시된 Gemini 5시간/주간 사용량(`usage`, 조회 기록이 없으면 `null`)을 함께 표시합니다.
+- macOS 메뉴 막대(`cswap menubar`)도 저장된 agy 계정과 캐시된 사용량을 `agy (Antigravity)` 섹션에 표시하며, *Settings → Auto-switch accounts*와 *Settings → Auto-switch agy*(`agy.autoswitch.enabled` 공유)가 모두 켜져 있으면 `AgyAutoSwitch`를 별도 스레드로 함께 실행합니다(자세한 내용은 [menubar.md](menubar.md)).
 - 후보가 마지막 사용량 기준 임계치 이상이면 기록된 초기화 시각까지 건너뜁니다. 우선순위가 높은 계정부터 고려하며, 같은 순위에서는 가용한 사용량 기록이 있는 계정을 먼저 선택합니다. 우선순위와 캐시 상태가 같으면 현재 슬롯 다음 번호부터 오름차순으로 순환합니다.
 - agy가 실행 중에도 기본 프로필이 바뀝니다. 새 세션은 선택된 로그인을 읽을 수 있습니다. 기존 세션의 계정 전환을 확실히 하려면 해당 세션을 다시 시작합니다. `cswap config set agy.autoswitch.requireIdle true`로 실행 중이거나 프로세스 상태를 확인할 수 없을 때 전환 및 라이브 재적용을 다음 틱으로 미룰 수 있습니다. 한도에 도달한 상태에서 전환이 막히면 경고가 표시됩니다.
 - `--dry-run`의 agy 판단은 저장된 사용량만 사용합니다. `--once`는 두 제공자의 결과를 오류(1), 전환 또는 전환 예정(0), 보류(3), 작업 없음(2) 순으로 보고합니다.

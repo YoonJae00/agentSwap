@@ -1005,3 +1005,231 @@ def test_format_title_attention_prefix():
     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
+
+
+# --- agy (Antigravity) menu bar helpers ---------------------------------------
+
+
+_AGY_USAGE = {
+    "fetchedAt": _dt.datetime.fromtimestamp(_NOW - 180, tz=_dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    ),
+    "fiveHour": {"usedPercent": 8.0, "resetsAt": _iso(2 * 3600 + 33 * 60)},
+    "weekly": {"usedPercent": 21.0, "resetsAt": _iso(6 * 86400)},
+}
+
+
+def test_agy_usage_summary_formats_windows_countdowns_and_age():
+    assert menubar.agy_usage_summary(_AGY_USAGE, _NOW) == (
+        "5h 8% (2h 33m) · 7d 21% (6d 0h) · read 3m ago"
+    )
+    assert menubar.agy_usage_summary(None, _NOW) == "no cached usage"
+    assert menubar.agy_usage_summary({}, _NOW) == "no cached usage"
+
+
+def test_agy_usage_summary_marks_passed_resets_with_question_mark():
+    usage = {
+        "fetchedAt": _dt.datetime.fromtimestamp(_NOW - 600, tz=_dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
+        "fiveHour": {"usedPercent": 90.0, "resetsAt": _iso(-60)},
+        "weekly": {"usedPercent": 40.0, "resetsAt": _iso(3 * 86400)},
+    }
+    assert menubar.agy_usage_summary(usage, _NOW) == "5h ? · 7d 40% (3d 0h) · read 10m ago"
+
+
+def test_format_agy_account_label_and_section_entries():
+    row1 = menubar.AgyMenuRow(
+        number=1, email="main@example.com", active=False, alias="main", usage=None, disabled=True
+    )
+    row2 = menubar.AgyMenuRow(
+        number=2, email="sub@example.com", active=True, alias="sub", usage=_AGY_USAGE
+    )
+    assert (
+        menubar.format_agy_account_label(row1, _NOW)
+        == "1  main  (main@example.com)  (disabled)  no cached usage"
+    )
+    assert (
+        menubar.format_agy_account_label(row2, _NOW)
+        == "2  sub  (sub@example.com)  5h 8% (2h 33m) · 7d 21% (6d 0h) · read 3m ago"
+    )
+
+    assert menubar.build_agy_section_entries(menubar.EMPTY_AGY_SNAPSHOT, agy_auto_enabled=False) == []
+    empty_on = menubar.build_agy_section_entries(menubar.EMPTY_AGY_SNAPSHOT, agy_auto_enabled=True)
+    assert [e["kind"] for e in empty_on] == ["header", "empty"]
+    assert empty_on[0]["title"] == "agy (Antigravity)"
+
+    entries = menubar.build_agy_section_entries(
+        {"accounts": [row1, row2]}, agy_auto_enabled=False, now=_NOW
+    )
+    assert [e["kind"] for e in entries] == ["header", "account", "account"]
+    assert entries[1]["number"] == 1 and entries[1]["active"] is False
+    assert entries[2]["number"] == 2 and entries[2]["active"] is True
+
+
+def test_format_title_appends_compact_agy_figure_matching_title_pct():
+    s_both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
+    assert (
+        menubar.format_title("loc@x.com", _USAGE, s_both, _NOW, alias="dev", agy_usage=_AGY_USAGE)
+        == "⇄ dev · 42% · 18% · agy 8%/21%"
+    )
+    s_5h = menubar.MenuBarSettings(show_account_name=False, title_pct="5h")
+    assert menubar.format_title("loc@x.com", _USAGE, s_5h, _NOW, agy_usage=_AGY_USAGE) == "⇄ 42% · agy 8%"
+    s_7d = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("loc@x.com", _USAGE, s_7d, _NOW, agy_usage=_AGY_USAGE) == "⇄ 18% · agy 21%"
+    s_off = menubar.MenuBarSettings(show_account_name=False, title_pct="off")
+    assert menubar.format_title("loc@x.com", _USAGE, s_off, _NOW, agy_usage=_AGY_USAGE) == "⇄"
+    # Active agy usage still shows when Claude has no active account.
+    assert menubar.format_title(None, None, s_both, _NOW, agy_usage=_AGY_USAGE) == "⇄ agy 8%/21%"
+    # Passed reset shows "?" in place.
+    passed = {
+        "fetchedAt": _iso(-60),
+        "fiveHour": {"usedPercent": 80.0, "resetsAt": _iso(-10)},
+        "weekly": {"usedPercent": 21.0, "resetsAt": _iso(86400)},
+    }
+    assert menubar.format_title(None, None, s_both, _NOW, agy_usage=passed) == "⇄ agy ?/21%"
+
+
+def test_should_run_agy_engine_and_toggle_setting(tmp_path: Path):
+    assert menubar.should_run_agy_engine(menu_auto_enabled=True, agy_auto_enabled=True) is True
+    assert menubar.should_run_agy_engine(menu_auto_enabled=True, agy_auto_enabled=False) is False
+    assert menubar.should_run_agy_engine(menu_auto_enabled=False, agy_auto_enabled=True) is False
+    assert menubar.should_run_agy_engine(menu_auto_enabled=False, agy_auto_enabled=False) is False
+
+    from claude_swap.settings import load_agy_autoswitch_settings
+
+    assert load_agy_autoswitch_settings(tmp_path).enabled is False
+    assert menubar.toggle_agy_autoswitch_setting(tmp_path) is True
+    assert load_agy_autoswitch_settings(tmp_path).enabled is True
+    assert menubar.toggle_agy_autoswitch_setting(tmp_path) is False
+    assert load_agy_autoswitch_settings(tmp_path).enabled is False
+
+
+def test_health_label_with_agy_state():
+    label, attn = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=10, refresh_interval=60,
+        agy_auto_enabled=True, agy_engine_running=True,
+    )
+    assert label == "Auto-switch running · usage read just now · agy auto-switch on"
+    assert attn is False
+
+    label, attn = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=10, refresh_interval=60,
+        agy_auto_enabled=False, agy_engine_running=False,
+    )
+    assert label == "Auto-switch running · usage read just now · agy auto-switch off"
+    assert attn is False
+
+    label, attn = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=10, refresh_interval=60,
+        agy_auto_enabled=True, agy_engine_running=False,
+    )
+    assert "⚠ agy auto-switch stopped" in label
+    assert attn is True
+
+    label, attn = menubar.health_label(
+        auto_enabled=False, engine_running=False, usage_age=10, refresh_interval=60,
+        agy_auto_enabled=True, agy_engine_running=False,
+    )
+    assert label == "Auto-switch off · usage read just now · agy auto-switch off"
+    assert attn is False
+
+
+def test_agy_event_notification_maps_switch_errors_exhaustion_and_ignores_polls():
+    from claude_swap.agy_autoswitch import AgyAutoEvent, AgyNoSwitchEvent, AgyPollEvent
+
+    seen: dict[str, float] = {}
+    poll = AgyPollEvent(
+        active={"number": 2}, windows_pct={"2": {"5h": 8.0}}, others=(), threshold=90.0
+    )
+    no_sw = AgyNoSwitchEvent(active=2, reason="below-threshold", detail="5h 8% < 90%")
+    assert menubar.agy_event_notification(poll, seen, 1000.0) is None
+    assert menubar.agy_event_notification(no_sw, seen, 1000.0) is None
+
+    switched = AgyAutoEvent("switched", "switched from slot 2 to slot 1", 2, 1)
+    assert menubar.agy_event_notification(switched, seen, 1000.0) == (
+        "agy auto-switched", "agy: switched from slot 2 to slot 1", True
+    )
+
+    err = AgyAutoEvent("error", "quota timed out")
+    assert menubar.agy_event_notification(err, seen, 1000.0) == (
+        "agy auto-switch error", "agy: quota timed out", False
+    )
+    # Rate-limited repeat stays silent until ENGINE_ERROR_REPEAT_S elapses.
+    assert menubar.agy_event_notification(err, seen, 1060.0) is None
+    assert menubar.agy_event_notification(err, seen, 1000.0 + ENGINE_ERROR_REPEAT_S) is not None
+
+    exhausted = AgyAutoEvent("blocked", "no eligible saved agy account", 2, exhausted=True)
+    notice = menubar.agy_event_notification(exhausted, seen, 2000.0)
+    assert notice is not None and notice[0] == "agy quota exhausted" and notice[2] is False
+
+    non_exhausted_blocked = AgyAutoEvent("blocked", "no eligible saved agy account", 2, exhausted=False)
+    assert menubar.agy_event_notification(non_exhausted_blocked, seen, 2000.0) is None
+
+
+def test_take_agy_snapshot_and_perform_agy_switch_respect_require_idle(temp_home, monkeypatch):
+    from claude_swap import agy as agy_module, paths
+    from claude_swap.agy import AgyManager, QuotaRow
+
+    def write_login(email, secret):
+        p = paths.get_agy_token_path(temp_home)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            "token": {"access_token": f"a-{secret}", "refresh_token": f"r-{secret}", "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "oauth",
+            "id_token_email": email,
+        }))
+
+    procs = [[]]
+    mgr = AgyManager(home=temp_home, process_finder=lambda: procs[0])
+    write_login("main@example.com", "M1")
+    mgr.add(alias="main")
+    write_login("sub@example.com", "S1")
+    mgr.add(alias="sub")
+    mgr.set_auto_policy("1", threshold=None, priority=None, disabled=True)
+    with mgr._locked():
+        mgr._record_quota(
+            mgr.resolve("sub"),
+            [
+                QuotaRow("Gemini Models", "Five Hour Limit Remaining", 92.0, "2099-01-01T05:00:00Z"),
+                QuotaRow("Gemini Models", "Weekly Limit Remaining", 79.0, "2099-01-08T00:00:00Z"),
+            ],
+            fetched_at=1796179175.0,
+        )
+
+    monkeypatch.setattr(
+        agy_module.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run agy"))
+    )
+    snap = menubar.take_agy_snapshot(mgr)
+    assert snap["active_number"] == 2
+    assert snap["active_alias"] == "sub"
+    assert snap["active_usage"]["fiveHour"]["usedPercent"] == 8.0
+    assert snap["accounts"][0].disabled is True
+    assert snap["accounts"][1].active is True
+
+    # Honors require_idle when an agy process is running.
+    procs[0] = [9999]
+    ok, subtitle, msg = menubar.perform_agy_switch(mgr, 1, require_idle=True)
+    assert ok is False and subtitle == "agy switch failed" and "9999" in msg
+    assert mgr.status()["number"] == 2
+
+    # Switches cleanly once idle and reminds the user to restart existing sessions.
+    procs[0] = []
+    ok, subtitle, msg = menubar.perform_agy_switch(mgr, 1, require_idle=True)
+    assert ok is True and subtitle == "agy switched to Account 1 [main]"
+    assert "restart" in msg.lower()
+    assert mgr.status()["number"] == 1
+
+    # Clicking already-active slot reports no switch needed.
+    ok, subtitle, msg = menubar.perform_agy_switch(mgr, 1, require_idle=False)
+    assert ok is True and "already" in subtitle.lower()
+
+
+def test_agy_engine_stopped_event_and_exit_guard():
+    engine = object()
+    ev = menubar.AgyEngineStoppedEvent(engine, "RuntimeError: agy boom")
+    assert ev.kind == "agy-engine-stopped"
+    assert ev.human() == "RuntimeError: agy boom"
+    assert menubar.AgyEngineStoppedEvent(engine).human() == "the agy engine loop ended on its own"
+    assert menubar.engine_exit_applies(engine, engine) is True
+    assert menubar.engine_exit_applies(object(), engine) is False

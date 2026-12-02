@@ -15,7 +15,13 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 ## Auto-switch
 
-Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](../README.md#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on: `cswap menubar --auto-switch` turns it on from the terminal (`--no-auto-switch` off), and both that command and `--service-status` say which it is. The menu's first row says whether auto-switch is running, off, or stopped (click it to restart) and when usage was last refreshed; the title carries a ⚠ while a stopped engine waits for that click.
+Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](../README.md#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on: `cswap menubar --auto-switch` turns it on from the terminal (`--no-auto-switch` off), and both that command and `--service-status` say which it is. The menu's first row says whether auto-switch is running, off, or stopped (click it to restart), when usage was last refreshed, and whether agy auto-switch is on or off; the title carries a ⚠ while a stopped engine waits for that click.
+
+## agy (Antigravity)
+
+When saved agy accounts exist (or *Settings → Auto-switch agy* is enabled), the menu includes an **agy (Antigravity)** section showing each slot's cached Gemini 5-hour and weekly usage with cache age, with the active slot checked. Clicking a row switches agy in the background (using the same path as `cswap agy switch`, honoring `agy.autoswitch.requireIdle`) and posts a notification reminding you to restart existing agy sessions. When cached Gemini usage is available and *Title percentage* is not *None*, the title appends a compact figure (`agy 8%/21%`, matching the 5h/7d/both setting).
+
+*Settings → Auto-switch agy* toggles the shared `agy.autoswitch.enabled` setting. When both *Auto-switch accounts* and *Auto-switch agy* are on, the menu bar runs `AgyAutoSwitch` in a separate background thread alongside Claude's engine, surfaces agy switches, exhaustion warnings, and errors as notifications, and waits cleanly for any in-flight `agy -p /quota` to finish on Quit. *Refresh now* also refreshes the active agy account's quota cache in the background.
 
 ## The wrapper app
 
