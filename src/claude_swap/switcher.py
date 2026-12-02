@@ -8932,9 +8932,9 @@ class ClaudeAccountSwitcher:
         - Any stale legacy ~/.claude-swap-backup directory left around from
           before the XDG migration
 
-        One file is left on purpose: ``session.MIGRATION_LOCK`` in ``~/.claude``,
-        an empty lock file. Deleting a lock another launch may be holding lets
-        a third one take a fresh copy of it at the same time.
+        Keep the empty session migration lock and locks beside the backup
+        directory. Removing a lock while another process holds it would let
+        a third process take a fresh copy at the same time.
         """
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
@@ -9023,6 +9023,12 @@ class ClaudeAccountSwitcher:
             print(dimmed("Cancelled"))
             return
 
+        from claude_swap.agy import AgyManager
+
+        with AgyManager(backup_dir=self.backup_dir / "agy").purge_lock():
+            self._purge_data(legacy, legacy_distinct, session_dirs)
+
+    def _purge_data(self, legacy: Path, legacy_distinct: bool, session_dirs: list[Path]) -> None:
         removed_items = []
 
         # Remove credentials. On macOS backups may be in the Keychain and/or .enc

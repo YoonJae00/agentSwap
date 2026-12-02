@@ -50,6 +50,11 @@ class TestConfigList:
             "autoswitch.includeApiKeyAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
+            "agy.autoswitch.enabled",
+            "agy.autoswitch.requireIdle",
+            "agy.autoswitch.threshold",
+            "agy.autoswitch.weeklyThreshold",
+            "agy.autoswitch.intervalSeconds",
             "ui.theme",
             "ui.orgTag",
             "run.shareHistory",
@@ -59,7 +64,7 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 16
+        assert out.count("(default)") == 21
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -86,7 +91,10 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 16
+        assert len(by_key) == 21
+        assert by_key["agy.autoswitch.enabled"]["value"] is False
+        assert by_key["agy.autoswitch.requireIdle"]["value"] is False
+        assert by_key["agy.autoswitch.intervalSeconds"]["value"] == 300.0
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         # An unset weekly line reports null, not the threshold it falls back
@@ -96,6 +104,24 @@ class TestConfigList:
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
         assert by_key["updates.check"]["value"] is True
         assert payload["unrecognized"] == []
+
+    def test_agy_nested_settings_merge_and_unset_independently(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        assert _run(["set", "autoswitch.threshold", "73"], capsys)[0] == 0
+        assert _run(["set", "agy.autoswitch.enabled", "true"], capsys)[0] == 0
+        assert _run(["set", "agy.autoswitch.threshold", "81"], capsys)[0] == 0
+        assert _run(["set", "agy.autoswitch.intervalSeconds", "299"], capsys)[0] == 1
+        base = path.read_bytes()
+        assert json.loads(base)["agy"] == {"autoswitch": {"enabled": True, "threshold": 81}}
+        local = path.with_name("settings.local.json")
+        local.touch()
+        assert _run(["set", "agy.autoswitch.enabled", "false"], capsys)[0] == 0
+        assert _run(["get", "agy.autoswitch.enabled"], capsys)[1].strip() == "false"
+        assert _run(["get", "agy.autoswitch.threshold"], capsys)[1].strip() == "81"
+        assert _run(["get", "autoswitch.threshold"], capsys)[1].strip() == "73"
+        assert _run(["unset", "agy.autoswitch.enabled"], capsys)[0] == 0
+        assert _run(["get", "agy.autoswitch.enabled"], capsys)[1].strip() == "true"
+        assert path.read_bytes() == base
 
     def test_list_warns_about_keys_nothing_reads(self, temp_home, capsys):
         path = _settings_file(capsys)

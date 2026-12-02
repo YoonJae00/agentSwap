@@ -70,6 +70,9 @@ from datetime import datetime
 from claude_swap import oauth
 from claude_swap.lines import window_line
 
+# agy runs a CLI subprocess for the live account's quota.
+AGY_QUOTA_INTERVAL_S = 300.0
+
 # Freshness floor shared by every collector: an entry younger than this is
 # served from the store without any fetch, so the maximum sustained rate on
 # one token is 1/SERVE_TTL_S regardless of how many surfaces are open.

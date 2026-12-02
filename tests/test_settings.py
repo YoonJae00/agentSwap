@@ -15,6 +15,7 @@ import pytest
 from claude_swap.exceptions import ConfigError
 from claude_swap.settings import (
     SETTING_SPECS,
+    AgyAutoSwitchSettings,
     atomic_write_json,
     AutoSwitchSettings,
     RunSettings,
@@ -342,6 +343,7 @@ class TestSettingSpecs:
     def test_defaults_match_dataclass(self):
         sources = {
             "autoswitch": AutoSwitchSettings(),
+            "agy.autoswitch": AgyAutoSwitchSettings(),
             "ui": UiSettings(),
             "run": RunSettings(),
             "updates": UpdateSettings(),
