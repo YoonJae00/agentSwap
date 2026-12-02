@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap.agy import (
-    AgyAccount, AgyError, AgyManager, AgyProcessesBusy, AgyTargetUnavailable,
+    AgyAccount, AgyError, AgyLockBusy, AgyManager, AgyProcessesBusy, AgyTargetUnavailable,
     QuotaRow, rotation_order,
 )
 from claude_swap.autoswitch import AutoSwitchEvent, TickOutcome, pct_label
@@ -51,10 +51,11 @@ def _account_ref(account: AgyAccount) -> dict:
 @dataclass(frozen=True)
 class AgyPollEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "agy-poll"
-    active: dict
+    active: int
     windows_pct: dict[str, dict[str, float]]
     others: tuple[dict, ...]
     threshold: float
+    active_alias: str | None = None
     weekly_threshold: float | None = None
     fetched_at: str | None = None
 
@@ -70,6 +71,8 @@ class AgyPollEvent(AutoSwitchEvent):
             "others": list(self.others),
             "threshold": self.threshold,
         }
+        if self.active_alias:
+            fields["activeAlias"] = self.active_alias
         if self.weekly_threshold is not None:
             fields["weeklyThreshold"] = self.weekly_threshold
         if self.fetched_at is not None:
@@ -77,8 +80,8 @@ class AgyPollEvent(AutoSwitchEvent):
         return fields
 
     def human(self) -> str:
-        num = self.active["number"]
-        alias = f" [{self.active['alias']}]" if self.active.get("alias") else ""
+        num = self.active
+        alias = f" [{self.active_alias}]" if self.active_alias else ""
         active_wins = self.windows_pct.get(str(num))
         used = f"{_format_windows(active_wins)} used" if active_wins else "usage unknown"
         if self.weekly_threshold is not None and self.weekly_threshold != self.threshold:
@@ -201,6 +204,11 @@ class AgyAutoSwitch:
             return []
         try:
             return self._evaluate_events(self.clock())
+        except AgyLockBusy:
+            event = self._dedupe_event(
+                AgyAutoEvent("pending", "another cswap agy command holds the live profile; retrying next tick")
+            )
+            return [event] if event is not None else []
         except AgyProcessesBusy:
             event = self._dedupe_event(
                 AgyAutoEvent("pending", "restoring the selected login is pending until agy is stopped")
@@ -305,7 +313,8 @@ class AgyAutoSwitch:
             active.threshold if active.threshold is not None else self.settings.threshold
         )
         return AgyPollEvent(
-            active=_account_ref(active),
+            active=active.number,
+            active_alias=active.alias,
             windows_pct=windows_pct,
             others=tuple(others),
             threshold=effective_threshold,
@@ -389,6 +398,11 @@ class AgyAutoSwitch:
                 )
             except AgyTargetUnavailable:
                 continue
+            except AgyLockBusy:
+                return AgyAutoEvent(
+                    "pending", "switch pending while another cswap agy command holds the live profile",
+                    active.number, target.number, exhausted,
+                )
             except AgyProcessesBusy:
                 return AgyAutoEvent(
                     "pending", "switch pending until agy is stopped and its process state can be verified",

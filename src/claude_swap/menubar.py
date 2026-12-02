@@ -273,6 +273,44 @@ class AgySwitchResultEvent:
 
 
 @dataclass(frozen=True)
+class QuitReadyEvent:
+    """Queued once off-main-thread shutdown waits complete so Quit runs cleanly."""
+
+    kind: ClassVar[str] = "quit-ready"
+
+
+# Bounded shutdown waits (run off the main/UI thread on Quit): give an in-flight
+# agy switch enough time to finish its Keychain/file write, and wait briefly
+# for an idle agy engine thread to unwind without freezing Quit or SIGTERMing
+# an in-flight `agy -p /quota` (which already runs in its own session).
+AGY_SWITCH_QUIT_TIMEOUT_S = 10.0
+AGY_ENGINE_QUIT_TIMEOUT_S = 2.0
+
+
+def wait_for_agy_shutdown(
+    switch_thread: threading.Thread | None,
+    engine_thread: threading.Thread | None,
+    *,
+    switch_timeout: float = AGY_SWITCH_QUIT_TIMEOUT_S,
+    engine_timeout: float = AGY_ENGINE_QUIT_TIMEOUT_S,
+) -> tuple[bool, bool]:
+    """Join in-flight agy worker threads with bounded timeouts.
+
+    Intended to run off the UI thread during Quit. Returns
+    ``(switch_finished, engine_finished)``.
+    """
+    switch_done = True
+    if switch_thread is not None and switch_thread.is_alive():
+        switch_thread.join(timeout=switch_timeout)
+        switch_done = not switch_thread.is_alive()
+    engine_done = True
+    if engine_thread is not None and engine_thread.is_alive():
+        engine_thread.join(timeout=engine_timeout)
+        engine_done = not engine_thread.is_alive()
+    return switch_done, engine_done
+
+
+@dataclass(frozen=True)
 class AgyMenuRow:
     """One saved agy account row for the menu bar's agy section."""
 
@@ -430,8 +468,8 @@ def build_agy_section_entries(
 
 
 def take_agy_snapshot(agy_manager) -> dict:
-    """Read saved agy accounts and cached quota without invoking ``agy``."""
-    raw_rows = agy_manager.rows()
+    """Read saved agy accounts and cached quota without invoking ``agy`` or reconciling."""
+    raw_rows = agy_manager.rows(reconcile=False)
     disabled_by_num = {a.number: a.disabled for a in agy_manager.accounts()}
     accounts: list[AgyMenuRow] = []
     active_number = None
@@ -1046,7 +1084,7 @@ def run(switcher) -> int:
         AppKit.NSApplicationActivationPolicyAccessory
     )
 
-    from claude_swap.agy import QUOTA_TIMEOUT_S, AgyManager
+    from claude_swap.agy import AgyManager
     from claude_swap.agy_autoswitch import AgyAutoSwitch
     from claude_swap.autoswitch import AutoSwitchEngine
     from claude_swap.settings import (
@@ -1081,9 +1119,12 @@ def run(switcher) -> int:
             self._refreshing = False
             self._agy_refreshing = False
             self._agy_switching = False
+            self._agy_switch_thread: threading.Thread | None = None
+            self._quitting = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
             self._settings_stamp = settings_stamp(switcher.backup_dir)
+            self._agy_auto_enabled_cached = self._read_agy_auto_enabled()
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
             # Auto-switch engines (the same ones `cswap auto` runs), hosted in
             # separate background threads while enabled.
@@ -1208,11 +1249,14 @@ def run(switcher) -> int:
             self._drain_engine_events()
             self._refresh_health_row()
 
-        def _agy_auto_enabled(self) -> bool:
+        def _read_agy_auto_enabled(self) -> bool:
             try:
                 return load_agy_autoswitch_settings(self.switcher.backup_dir).enabled
             except Exception:
                 return False
+
+        def _agy_auto_enabled(self) -> bool:
+            return self._agy_auto_enabled_cached
 
         def _detect_settings_change(self):
             try:
@@ -1222,6 +1266,7 @@ def run(switcher) -> int:
             if stamp == self._settings_stamp:
                 return
             self._settings_stamp = stamp
+            self._agy_auto_enabled_cached = self._read_agy_auto_enabled()
             self._sync_agy_engine()
             self._dirty = True
 
@@ -1333,7 +1378,7 @@ def run(switcher) -> int:
             if want and self._agy_engine is None:
                 self._start_agy_engine(agy_settings)
             elif not want and self._agy_engine is not None:
-                self._stop_agy_engine(join=False)
+                self._stop_agy_engine()
 
         def _start_agy_engine(self, agy_settings):
             """Run AgyAutoSwitch in its own thread beside the Claude engine."""
@@ -1375,7 +1420,7 @@ def run(switcher) -> int:
             finally:
                 self._on_engine_event(AgyEngineStoppedEvent(engine, error))
 
-        def _stop_agy_engine(self, *, join: bool = False):
+        def _stop_agy_engine(self) -> threading.Thread | None:
             stop_event = self._agy_stop
             thread = self._agy_thread
             self._agy_engine = None
@@ -1384,9 +1429,7 @@ def run(switcher) -> int:
             self._agy_engine_failure = None
             if stop_event is not None:
                 stop_event.set()
-            if join and thread is not None and thread.is_alive():
-                # Let any in-flight `agy -p /quota` finish cleanly without SIGTERM.
-                thread.join(timeout=QUOTA_TIMEOUT_S + 2.0)
+            return thread
 
         def _on_engine_event(self, event):
             # Runs on the engine thread; must not raise. Queue for the main
@@ -1435,6 +1478,9 @@ def run(switcher) -> int:
                 elif ev.kind == "agy-switch-result":
                     rumps.notification("claude-swap", ev.subtitle, ev.message)
                     self.refresh_async()
+                elif ev.kind == "quit-ready":
+                    rumps.quit_application()
+                    return
                 elif ev.kind == "agy-engine-stopped":
                     if engine_exit_applies(self._agy_engine, ev.engine):
                         self._agy_engine = None
@@ -1724,12 +1770,14 @@ def run(switcher) -> int:
 
         def _make_agy_switch_to(self, num):
             def cb(_sender):
-                if self._agy_switching:
+                if self._agy_switching or self._quitting:
                     return
                 self._agy_switching = True
-                threading.Thread(
+                thread = threading.Thread(
                     target=self._agy_switch_worker, args=(num,), daemon=True
-                ).start()
+                )
+                self._agy_switch_thread = thread
+                thread.start()
             return cb
 
         def _agy_switch_worker(self, num):
@@ -1745,6 +1793,7 @@ def run(switcher) -> int:
                 )
                 self._on_engine_event(AgySwitchResultEvent(ok, subtitle, message))
             finally:
+                self._agy_switch_thread = None
                 self._agy_switching = False
 
         def _switch(self, strategy):
@@ -1856,9 +1905,35 @@ def run(switcher) -> int:
             self.refresh_async(full=True)  # explicit user refresh → full pass
 
         def on_quit(self, _sender):
+            if self._quitting:
+                return
+            self._quitting = True
+            self.refresh_timer.stop()
             self._stop_engine()
-            self._stop_agy_engine(join=True)
-            rumps.quit_application()
+            agy_thread = self._stop_agy_engine()
+            switch_thread = self._agy_switch_thread
+            has_inflight = (
+                (switch_thread is not None and switch_thread.is_alive())
+                or (agy_thread is not None and agy_thread.is_alive())
+            )
+            if not has_inflight:
+                rumps.quit_application()
+                return
+            # Finish bounded joins off the main/UI thread so an in-flight agy
+            # switch completes its Keychain/file write without freezing AppKit
+            # or SIGTERMing an in-flight `agy -p /quota`.
+            threading.Thread(
+                target=self._finish_quit,
+                args=(switch_thread, agy_thread),
+                name="cswap-menubar-quit",
+                daemon=True,
+            ).start()
+
+        def _finish_quit(self, switch_thread, agy_thread):
+            try:
+                wait_for_agy_shutdown(switch_thread, agy_thread)
+            finally:
+                self._on_engine_event(QuitReadyEvent())
 
         def on_toggle_name(self, _sender):
             self.settings.show_account_name = not self.settings.show_account_name
@@ -1909,13 +1984,14 @@ def run(switcher) -> int:
                 self._sync_agy_engine()
             else:
                 self._stop_engine()
-                self._stop_agy_engine(join=False)
+                self._stop_agy_engine()
             self.rebuild_menu()
 
         def on_toggle_agy_autoswitch(self, _sender):
             try:
-                toggle_agy_autoswitch_setting(self.switcher.backup_dir)
+                new_value = toggle_agy_autoswitch_setting(self.switcher.backup_dir)
                 self._settings_stamp = settings_stamp(self.switcher.backup_dir)
+                self._agy_auto_enabled_cached = new_value
             except Exception as e:
                 rumps.alert(
                     title="claude-swap", message=f"Couldn't change Auto-switch agy: {e}"

@@ -926,7 +926,7 @@ Examples:
         if action in ("remove", "alias", "policy"):
             manager.reconcile()
         if action == "list":
-            rows = manager.rows()
+            rows = manager.rows(reconcile=False)
             if want_json:
                 print(json.dumps({"schemaVersion": 1, "accounts": rows}, indent=2))
                 return

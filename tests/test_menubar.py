@@ -1140,11 +1140,15 @@ def test_agy_event_notification_maps_switch_errors_exhaustion_and_ignores_polls(
 
     seen: dict[str, float] = {}
     poll = AgyPollEvent(
-        active={"number": 2}, windows_pct={"2": {"5h": 8.0}}, others=(), threshold=90.0
+        active=2, active_alias="sub", windows_pct={"2": {"5h": 8.0}}, others=(), threshold=90.0
     )
     no_sw = AgyNoSwitchEvent(active=2, reason="below-threshold", detail="5h 8% < 90%")
     assert menubar.agy_event_notification(poll, seen, 1000.0) is None
     assert menubar.agy_event_notification(no_sw, seen, 1000.0) is None
+
+    # Quiet lock-busy pending must NOT trigger a notification.
+    lock_pending = AgyAutoEvent("pending", "another cswap agy command holds the live profile", exhausted=False)
+    assert menubar.agy_event_notification(lock_pending, seen, 1000.0) is None
 
     switched = AgyAutoEvent("switched", "switched from slot 2 to slot 1", 2, 1)
     assert menubar.agy_event_notification(switched, seen, 1000.0) == (
@@ -1233,3 +1237,65 @@ def test_agy_engine_stopped_event_and_exit_guard():
     assert menubar.AgyEngineStoppedEvent(engine).human() == "the agy engine loop ended on its own"
     assert menubar.engine_exit_applies(engine, engine) is True
     assert menubar.engine_exit_applies(object(), engine) is False
+
+
+def test_take_agy_snapshot_is_readonly_and_does_not_reconcile_drift(temp_home):
+    from claude_swap import paths
+    from claude_swap.agy import AgyManager
+
+    def make_token(email, secret, expiry="2099-01-01T00:00:00Z", refresh=None):
+        return json.dumps({
+            "token": {
+                "access_token": f"a-{secret}",
+                "refresh_token": f"r-{secret if refresh is None else refresh}",
+                "expiry": expiry,
+            },
+            "auth_method": "oauth",
+            "id_token_email": email,
+        }).encode()
+
+    mgr = AgyManager(home=temp_home, process_finder=lambda: [4242])
+    token_path = paths.get_agy_token_path(temp_home)
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_bytes(make_token("a@example.com", "A1"))
+    mgr.add(alias="main")
+    token_path.write_bytes(make_token("b@example.com", "B1"))
+    mgr.add(alias="sub")
+    mgr.switch("1")
+
+    # Simulate drift while agy is running: menu bar snapshot must NOT reconcile or overwrite live file.
+    drifted = make_token("b@example.com", "B2", expiry="2099-02-01T00:00:00Z", refresh="B1")
+    token_path.write_bytes(drifted)
+    snap = menubar.take_agy_snapshot(mgr)
+    assert token_path.read_bytes() == drifted
+    assert snap["accounts"][0].reconcile_pending is True
+    assert snap["accounts"][1].active is True
+
+
+def test_wait_for_agy_shutdown_joins_switch_and_bounds_slow_engine():
+    import threading
+
+    switch_done_flag = threading.Event()
+    release_engine = threading.Event()
+
+    def switch_worker():
+        switch_done_flag.wait(0.05)
+
+    def slow_engine():
+        release_engine.wait(5.0)
+
+    t_switch = threading.Thread(target=switch_worker, daemon=True)
+    t_engine = threading.Thread(target=slow_engine, daemon=True)
+    t_switch.start()
+    t_engine.start()
+    try:
+        sw_done, eng_done = menubar.wait_for_agy_shutdown(
+            t_switch, t_engine, switch_timeout=1.0, engine_timeout=0.05
+        )
+        assert sw_done is True
+        assert eng_done is False
+    finally:
+        release_engine.set()
+        t_engine.join(timeout=1.0)
+
+    assert menubar.wait_for_agy_shutdown(None, None) == (True, True)

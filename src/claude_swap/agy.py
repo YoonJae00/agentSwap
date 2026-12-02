@@ -1093,9 +1093,15 @@ class AgyManager:
     def _by_email(self, accounts: list[AgyAccount], email: str | None) -> AgyAccount | None:
         return next((a for a in accounts if _same(a.email, email)), None)
 
-    def rows(self) -> list[dict]:
-        """One JSON-ready row per slot, with ``active`` read from the live login."""
-        reconciled = self.reconcile(skip_if_busy=True)
+    def rows(self, *, reconcile: bool = False) -> list[dict]:
+        """One JSON-ready row per slot, with ``active`` read from the live login.
+
+        Strictly read-only by default (``reconcile=False``) so periodic reads
+        (``cswap agy list --json``, menu bar snapshots, external usage plugins)
+        never rewrite the live login or bypass ``requireIdle``. Any drift is
+        reported via ``selected`` / ``reconcilePending``.
+        """
+        reconciled = self.reconcile(skip_if_busy=True) if reconcile else False
         accounts = self.accounts()
         live = self.live_email()
         drift = None if reconciled else self._selection_change(accounts)

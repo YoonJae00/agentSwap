@@ -21,7 +21,7 @@ Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap aut
 
 When saved agy accounts exist (or *Settings → Auto-switch agy* is enabled), the menu includes an **agy (Antigravity)** section showing each slot's cached Gemini 5-hour and weekly usage with cache age, with the active slot checked. Clicking a row switches agy in the background (using the same path as `cswap agy switch`, honoring `agy.autoswitch.requireIdle`) and posts a notification reminding you to restart existing agy sessions. When cached Gemini usage is available and *Title percentage* is not *None*, the title appends a compact figure (`agy 8%/21%`, matching the 5h/7d/both setting).
 
-*Settings → Auto-switch agy* toggles the shared `agy.autoswitch.enabled` setting. When both *Auto-switch accounts* and *Auto-switch agy* are on, the menu bar runs `AgyAutoSwitch` in a separate background thread alongside Claude's engine, surfaces agy switches, exhaustion warnings, and errors as notifications, and waits cleanly for any in-flight `agy -p /quota` to finish on Quit. *Refresh now* also refreshes the active agy account's quota cache in the background.
+*Settings → Auto-switch agy* toggles the shared `agy.autoswitch.enabled` setting. When both *Auto-switch accounts* and *Auto-switch agy* are on, the menu bar runs `AgyAutoSwitch` in a separate background thread alongside Claude's engine and surfaces agy switches, exhaustion warnings, and errors as notifications. On *Quit*, it finishes bounded shutdown waits off the UI thread so any in-flight agy switch completes cleanly without freezing the menu or sending SIGTERM to an in-flight `agy -p /quota`. *Refresh now* also refreshes the active agy account's quota cache in the background.
 
 ## The wrapper app
 

@@ -2015,9 +2015,11 @@ def test_agy_auto_below_threshold_emits_on_fresh_fetch_dedupes_between_and_hides
         poll_json = events1[0].to_json()
         no_switch_json = events1[1].to_json()
         assert poll_json["provider"] == "agy"
-        assert poll_json["active"] == {"number": 2, "alias": "sub"}
+        assert poll_json["active"] == 2
+        assert poll_json["activeAlias"] == "sub"
         assert poll_json["windowsPct"] == {"2": {"5h": 8.0, "7d": 21.0}, "1": {"5h": 0.0, "7d": 40.0}}
         assert poll_json["fetchedAt"] == "2026-12-02T02:39:35Z"
+        assert no_switch_json["active"] == 2
         assert no_switch_json["reason"] == "below-threshold"
         assert no_switch_json["detail"] == "7d 21% < 90%"
         for text in (
@@ -2117,3 +2119,50 @@ def test_auto_cli_startup_line_and_below_threshold_once(manager, temp_home, caps
         events = [json.loads(line) for line in out.splitlines() if line.strip()]
         assert [e["event"] for e in events] == ["agy-poll", "agy-no-switch"]
         assert "@example.com" not in out
+
+
+def test_agy_list_never_reconciles_drifted_live_login(manager, temp_home, capsys):
+    """Read-only agy list / rows() must not rewrite the live login even when locks are free."""
+    _two_accounts(manager, temp_home)
+    manager.switch("1")
+    drifted = _token("b@example.com", "B2", "2026-12-05T00:00:00Z", refresh="B1")
+    manager.live_token_path.write_bytes(drifted)
+
+    # Even with no live lock held, `rows()` and `cswap agy list --json` must not mutate live login.
+    rows = manager.rows()
+    assert _live(temp_home) == drifted
+    assert rows[0]["selected"] is True and rows[0]["reconcilePending"] is True
+    assert rows[1]["active"] is True
+
+    code, out, err = _run_cli(["agy", "list", "--json"], capsys)
+    assert code == 0, err
+    assert _live(temp_home) == drifted
+    parsed = json.loads(out)["accounts"]
+    assert parsed[0]["selected"] is True and parsed[0]["reconcilePending"] is True
+
+
+def test_agy_autoswitch_treats_lock_busy_as_pending_not_error(manager, temp_home):
+    from claude_swap.agy import AgyLockBusy
+
+    _two_accounts(manager, temp_home)
+    active = manager.resolve("2")
+    engine = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True), clock=lambda: 1000.0)
+
+    # Lock contention during auto_snapshot -> quiet pending (not error).
+    with patch.object(manager, "auto_snapshot", side_effect=AgyLockBusy("busy")):
+        event = engine.tick()
+        assert event is not None
+        assert event.status == "pending"
+        assert event.exhausted is False
+
+    # Lock contention during switch -> pending (not error).
+    over = [QuotaRow("Gemini Models", "Five Hour Limit Remaining", 5.0, "2099-01-01T05:00:00Z")]
+    with manager._locked():
+        manager._record_quota(active, over, fetched_at=1000.0)
+    engine2 = AgyAutoSwitch(manager, AgyAutoSwitchSettings(enabled=True), clock=lambda: 1000.0)
+    with patch.object(manager, "auto_snapshot", return_value=(active, manager.accounts(), False)), \
+         patch.object(manager, "switch", side_effect=AgyLockBusy("busy")):
+        event2 = engine2.tick()
+        assert event2 is not None
+        assert event2.status == "pending"
+        assert event2.exhausted is False
