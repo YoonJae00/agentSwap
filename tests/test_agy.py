@@ -1166,14 +1166,17 @@ def test_switch_recovers_selection_after_interrupted_publication(manager, temp_h
 # -- macOS / keyring / review-fix coverage ----------------------------------
 
 
+def _b64_kc(data: bytes) -> str:
+    return "go-keyring-base64:" + base64.b64encode(data).decode("ascii")
+
+
 def test_macos_keychain_add_switch_status_and_go_keyring_base64_decode(
     manager, temp_home, monkeypatch, block_real_keychain
 ):
     monkeypatch.setattr(agy_module.sys, "platform", "darwin")
     monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
     tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
-    b64_a = "go-keyring-base64:" + base64.b64encode(tok_a).decode("ascii")
-    block_real_keychain.set_password("gemini", "antigravity", b64_a)
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_a))
     assert not manager.live_token_path.exists()
 
     state = manager.status()
@@ -1183,14 +1186,18 @@ def test_macos_keychain_add_switch_status_and_go_keyring_base64_decode(
     acc_a, created = manager.add(alias="work")
     assert created and acc_a.number == 1
 
-    # Seed Account B as hex-encoded (simulating security -w hex output for multiline JSON).
+    # Seed Account B as hex-encoded (simulating security -w hex output for multiline JSON)
+    # to confirm read/add decodes hex Keychain items.
     tok_b_pretty = json.dumps(json.loads(_token("b@example.com", "B1")), indent=2).encode()
     block_real_keychain.set_password("gemini", "antigravity", tok_b_pretty.hex())
+    acc_b, created = manager.add()
+    assert created and acc_b.number == 2
+
+    # Switch only writes go-keyring-base64: when the live Keychain item already uses it.
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_b_pretty))
     # Leave a stale same-account file on disk to verify Keychain switch cleans it up.
     manager.live_token_path.parent.mkdir(parents=True, exist_ok=True)
     manager.live_token_path.write_bytes(tok_b_pretty)
-    acc_b, created = manager.add()
-    assert created and acc_b.number == 2
 
     res = manager.switch("work")
     assert res["changed"] and res["account"].number == 1
@@ -1245,11 +1252,11 @@ def test_macos_keychain_publish_failure_rolls_back_project_and_preserves_foreign
     monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
     tok_a = _token("a@example.com", "A1")
     tok_b = _token("b@example.com", "B1")
-    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_a))
     _project(temp_home).parent.mkdir(parents=True, exist_ok=True)
     _project(temp_home).write_text("proj-a")
     manager.add()
-    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_b))
     _project(temp_home).write_text("proj-b")
     manager.add()
 
@@ -1543,9 +1550,9 @@ def test_macos_keychain_switch_preserves_distinct_same_account_and_unreadable_fi
 
     tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
     tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
-    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_a))
     manager.add()
-    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_b))
     manager.add()
 
     # Case 1: File holds a DIFFERENT grant (new refresh token) for the SAME email as outgoing B.
@@ -1783,19 +1790,22 @@ def test_auto_loop_exit_lets_inflight_quota_finish_without_sigterm(temp_home, tm
 def test_macos_keychain_readback_mismatch_restores_previous_and_rolls_back_switch(
     temp_home, monkeypatch
 ):
-    """Item 1: fake `security` returning rc 0 with mangled stored data triggers restore & rollback."""
+    """Fake `security` returning rc 0 with mangled data restores via `-X` hex and rolls back."""
+    import shlex
+
     monkeypatch.setattr(agy_module.sys, "platform", "darwin")
     monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
     monkeypatch.setattr(agy_module, "_linux_secret_service_state", lambda: "absent")
 
     tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
     tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
-    raw_a = "go-keyring-base64:" + base64.b64encode(tok_a).decode("ascii")
-    raw_b = "go-keyring-base64:" + base64.b64encode(tok_b).decode("ascii")
+    raw_a = _b64_kc(tok_a)
+    raw_b = _b64_kc(tok_b)
 
     kc_store: dict[tuple[str, str], str] = {}
     corrupt_next_write = [False]
     seen_stdin_lines: list[str] = []
+    write_modes: list[str] = []
 
     def fake_security(cmd, *, input=None, **kwargs):
         assert cmd[0] == "/usr/bin/security"
@@ -1809,17 +1819,27 @@ def test_macos_keychain_readback_mismatch_restores_previous_and_rolls_back_switc
         if cmd[1] == "-i":
             assert input is not None
             seen_stdin_lines.append(input)
-            # Parse: add-generic-password -U -a "acct" -s "svc" -w "value"
-            import shlex
             parts = shlex.split(input)
             acct = parts[parts.index("-a") + 1]
             svc = parts[parts.index("-s") + 1]
-            val = parts[parts.index("-w") + 1]
+            if "-X" in parts:
+                write_modes.append("-X")
+                val = bytes.fromhex(parts[parts.index("-X") + 1]).decode("utf-8")
+            else:
+                write_modes.append("-w")
+                val = parts[parts.index("-w") + 1]
             if corrupt_next_write[0]:
                 corrupt_next_write[0] = False
                 kc_store[(svc, acct)] = val + "-CORRUPTED"
             else:
                 kc_store[(svc, acct)] = val
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "add-generic-password":
+            acct = cmd[cmd.index("-a") + 1]
+            svc = cmd[cmd.index("-s") + 1]
+            assert "-X" in cmd
+            write_modes.append("-X")
+            kc_store[(svc, acct)] = bytes.fromhex(cmd[cmd.index("-X") + 1]).decode("utf-8")
             return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[1] == "delete-generic-password":
             acct = cmd[cmd.index("-a") + 1]
@@ -1840,11 +1860,12 @@ def test_macos_keychain_readback_mismatch_restores_previous_and_rolls_back_switc
     _project(temp_home).write_text("proj-b")
     mgr.add()
 
-    # Corrupt the write of A -> must detect read-back mismatch, restore raw_b, rollback project & selection.
+    # Corrupt the write of A -> must detect read-back mismatch, restore raw_b via -X, rollback.
     corrupt_next_write[0] = True
-    with pytest.raises(AgyError, match="verification failed"):
+    with pytest.raises(AgyError, match="verification failed.*restored previous login"):
         mgr.switch("1")
 
+    assert write_modes == ["-w", "-X"]
     assert kc_store[("gemini", "antigravity")] == raw_b
     assert _project(temp_home).read_text() == "proj-b"
     assert mgr.status()["number"] == 2
@@ -1865,9 +1886,9 @@ def test_macos_keychain_cleanup_failure_warns_keeps_file_and_succeeds(
 
     tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
     tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
-    block_real_keychain.set_password("gemini", "antigravity", tok_a.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_a))
     manager.add()
-    block_real_keychain.set_password("gemini", "antigravity", tok_b.decode())
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_b))
     manager.add()
 
     distinct_file = _token("b@example.com", "B-FILE", "2026-12-05T00:00:00Z", refresh="B-FILE-RT")
@@ -1884,3 +1905,148 @@ def test_macos_keychain_cleanup_failure_warns_keeps_file_and_succeeds(
     assert token_email(agy_module._decode_macos_keychain_token(stored)) == "a@example.com"
     assert manager.live_token_path.read_bytes() == distinct_file
     assert manager.status()["number"] == 1
+
+
+def test_macos_keychain_switch_requires_go_keyring_base64_prefix(
+    manager, temp_home, monkeypatch, block_real_keychain
+):
+    """Mac Keychain switch only writes go-keyring-base64: when previous_raw already has that prefix."""
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_a))
+    _project(temp_home).parent.mkdir(parents=True, exist_ok=True)
+    _project(temp_home).write_text("proj-a")
+    manager.add()
+    block_real_keychain.set_password("gemini", "antigravity", _b64_kc(tok_b))
+    _project(temp_home).write_text("proj-b")
+    manager.add()
+
+    # 1. Existing item has go-keyring-base64: -> switch succeeds.
+    assert manager.switch("1")["changed"]
+    assert block_real_keychain.get_password("gemini", "antigravity") == _b64_kc(tok_a)
+    assert _project(temp_home).read_text() == "proj-a"
+    assert manager.switch("2")["changed"]
+    assert _project(temp_home).read_text() == "proj-b"
+    assert manager.status()["number"] == 2
+
+    # 2. Raw JSON, hex, or other unknown previous_raw -> refuse with no change.
+    for label, raw_val in [
+        ("raw", tok_b.decode()),
+        ("hex", tok_b.hex()),
+        ("hex-b64", _b64_kc(tok_b).encode("utf-8").hex()),
+        ("other", "custom-format:" + base64.b64encode(tok_b).decode("ascii")),
+    ]:
+        block_real_keychain.set_password("gemini", "antigravity", raw_val)
+        _project(temp_home).write_text("proj-b")
+        with pytest.raises(AgyError, match="AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"):
+            manager.switch("1")
+        assert block_real_keychain.get_password("gemini", "antigravity") == raw_val, label
+        assert _project(temp_home).read_text() == "proj-b", label
+        assert manager._read_selection()["storageNumber"] == 2, label
+
+    # 3. Missing Keychain item (and no live file) -> refuse with no change.
+    block_real_keychain.delete_password("gemini", "antigravity")
+    manager.live_token_path.unlink(missing_ok=True)
+    with pytest.raises(AgyError, match="AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"):
+        manager.switch("1")
+    assert block_real_keychain.get_password("gemini", "antigravity") is None
+    assert _project(temp_home).read_text() == "proj-b"
+    assert manager._read_selection()["storageNumber"] == 2
+
+
+@pytest.mark.no_keychain_fake
+def test_macos_keychain_restore_failure_reports_relogin_and_slot(temp_home, monkeypatch):
+    """When hex -X restore or its read-back fails, report re-login guidance and the saved slot."""
+    import shlex
+
+    monkeypatch.setattr(agy_module.sys, "platform", "darwin")
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    monkeypatch.setattr(agy_module, "_linux_secret_service_state", lambda: "absent")
+
+    tok_a = _token("a@example.com", "A1", "2026-12-01T00:00:00Z")
+    tok_b = _token("b@example.com", "B1", "2026-12-01T00:00:00Z")
+    raw_a = _b64_kc(tok_a)
+    raw_b = _b64_kc(tok_b)
+
+    kc_store: dict[tuple[str, str], str] = {}
+    mode = ["corrupt_both"]  # "corrupt_both" | "fail_restore_write"
+    write_modes: list[str] = []
+
+    def fake_security(cmd, *, input=None, **kwargs):
+        assert cmd[0] == "/usr/bin/security"
+        if cmd[1] == "find-generic-password":
+            acct = cmd[cmd.index("-a") + 1]
+            svc = cmd[cmd.index("-s") + 1]
+            val = kc_store.get((svc, acct))
+            if val is None:
+                return agy_module.subprocess.CompletedProcess(cmd, 44, "", "not found")
+            return agy_module.subprocess.CompletedProcess(cmd, 0, val + "\n", "")
+        if cmd[1] == "-i":
+            assert input is not None
+            parts = shlex.split(input)
+            acct = parts[parts.index("-a") + 1]
+            svc = parts[parts.index("-s") + 1]
+            if "-X" in parts:
+                write_modes.append("-X")
+                if mode[0] == "fail_restore_write":
+                    return agy_module.subprocess.CompletedProcess(cmd, 1, "", "keychain locked")
+                val = bytes.fromhex(parts[parts.index("-X") + 1]).decode("utf-8")
+                kc_store[(svc, acct)] = val + "-STILL-CORRUPT"
+                return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+            write_modes.append("-w")
+            val = parts[parts.index("-w") + 1]
+            kc_store[(svc, acct)] = val + "-CORRUPT"
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "add-generic-password":
+            assert "-X" in cmd
+            write_modes.append("-X")
+            if mode[0] == "fail_restore_write":
+                return agy_module.subprocess.CompletedProcess(cmd, 1, "", "keychain locked")
+            acct = cmd[cmd.index("-a") + 1]
+            svc = cmd[cmd.index("-s") + 1]
+            val = bytes.fromhex(cmd[cmd.index("-X") + 1]).decode("utf-8")
+            kc_store[(svc, acct)] = val + "-STILL-CORRUPT"
+            return agy_module.subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected security cmd: {cmd}")
+
+    monkeypatch.setattr("claude_swap.macos_keychain.subprocess.run", fake_security)
+    mgr = AgyManager(home=temp_home, process_finder=lambda: [])
+
+    kc_store[("gemini", "antigravity")] = raw_a
+    _project(temp_home).parent.mkdir(parents=True, exist_ok=True)
+    _project(temp_home).write_text("proj-a")
+    mgr.add()
+
+    kc_store[("gemini", "antigravity")] = raw_b
+    _project(temp_home).write_text("proj-b")
+    mgr.add()
+
+    # Case 1: restore write returns rc 0, but read-back still mismatches previous_raw.
+    mode[0] = "corrupt_both"
+    write_modes.clear()
+    with pytest.raises(AgyError) as exc_info:
+        mgr.switch("1")
+    msg = str(exc_info.value)
+    assert "re-login with `agy`" in msg
+    assert "slot 2" in msg
+    assert "b@example.com" not in msg and "B1" not in msg
+    assert write_modes == ["-w", "-X"]
+    assert _project(temp_home).read_text() == "proj-b"
+    assert mgr._read_selection() is None
+
+    # Case 2: restore write itself fails with non-zero exit code.
+    kc_store[("gemini", "antigravity")] = raw_b
+    mode[0] = "fail_restore_write"
+    write_modes.clear()
+    with pytest.raises(AgyError) as exc_info2:
+        mgr.switch("1")
+    msg2 = str(exc_info2.value)
+    assert "re-login with `agy`" in msg2
+    assert "slot 2" in msg2
+    assert "b@example.com" not in msg2 and "B1" not in msg2
+    assert write_modes == ["-w", "-X"]
+    assert _project(temp_home).read_text() == "proj-b"
+    assert mgr._read_selection() is None
