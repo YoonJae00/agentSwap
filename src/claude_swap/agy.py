@@ -41,12 +41,14 @@ How cswap manages the live login per host:
   :mod:`claude_swap.macos_keychain` (``/usr/bin/security``), decoding
   ``go-keyring-base64:``, hex or raw UTF-8, and falls back to the token file
   when no Keychain item exists (or over SSH if Keychain is locked). Switching
-  publishes to the same backend it read from; Keychain writes encode with
-  ``go-keyring-base64:`` (quote- and escape-free, native to
-  ``zalando/go-keyring``) over stdin-only ``security -i`` (``-w``, never
-  falling back to argv), read back the written item to verify exact equality
-  (restoring the previous Keychain value and rolling back on mismatch), and
-  best-effort clean up any stale file after verifying or rescuing its copy.
+  publishes to the same backend it read from; Keychain writes require an
+  existing live Keychain item already prefixed with ``go-keyring-base64:``
+  (refusing otherwise and suggesting ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1``),
+  encode with ``go-keyring-base64:`` over stdin-only ``security -i`` (``-w``,
+  never falling back to argv), read back the written item to verify exact
+  equality, and on mismatch restore the previous item via the hex ``-X``
+  writer (:func:`macos_keychain.set_password`) with a read-back verification
+  before rolling back. Post-publish stale-file cleanup is best-effort.
 - **Linux Secret Service**: probes ``NameHasOwner`` and
   ``ListActivatableNames`` for ``org.freedesktop.secrets`` (cached per manager)
   when D-Bus is present (not SSH/container/WSL/marker/force-file). Active or
@@ -1412,6 +1414,12 @@ class AgyManager:
             live_token, live_backend = self._read_live_login()
             live = token_email(live_token)
             if live_token is not None and live is None:
+                if live_backend == "keychain":
+                    raise AgyError(
+                        "The live agy macOS Keychain item could not be decoded or uses an "
+                        "unsupported format; refusing to overwrite it. "
+                        "Set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 to use file-based switching instead."
+                    )
                 raise AgyError(
                     "The live agy login names no account or has incomplete OAuth credentials. "
                     "Move it aside before switching."
@@ -1508,23 +1516,31 @@ class AgyManager:
 
     @staticmethod
     def _restore_keychain_value(previous_raw: str | None) -> bool:
+        """Restore the previous macOS Keychain value via hex ``-X`` and verify read-back."""
         try:
             if previous_raw is None:
                 macos_keychain.delete_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
-            else:
-                try:
-                    macos_keychain.set_password_stdin_only(
-                        KEYRING_SERVICE, KEYRING_ACCOUNT, previous_raw
-                    )
-                except macos_keychain.KeychainError:
-                    # Previous item may have been non-ASCII/multiline/oversized
-                    # from an external writer; fall back to hex writer to restore it.
-                    macos_keychain.set_password(
-                        KEYRING_SERVICE, KEYRING_ACCOUNT, previous_raw
-                    )
-            return True
+                return macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT) is None
+            macos_keychain.set_password(KEYRING_SERVICE, KEYRING_ACCOUNT, previous_raw)
+            return macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT) == previous_raw
         except macos_keychain.KEYCHAIN_ERRORS:
             return False
+
+    def _keychain_verify_failure(
+        self, reason: str, previous_raw: str | None, expected: bytes | None
+    ) -> AgyError:
+        if self._restore_keychain_value(previous_raw):
+            return AgyError(f"{reason}; restored previous login")
+        previous_owner = self._by_email(self.accounts(), token_email(expected))
+        slot_hint = (
+            f" (slot {previous_owner.number} still holds the saved token)"
+            if previous_owner is not None
+            else ""
+        )
+        return AgyError(
+            f"{reason} and restoring the previous Keychain item failed; "
+            f"the live agy login may need re-login with `agy`{slot_hint}"
+        )
 
     def _publish_live_keychain(
         self, token: bytes, project: bytes | None, *, expected: bytes | None
@@ -1544,6 +1560,17 @@ class AgyManager:
             current = _decode_macos_keychain_token(previous_raw) if previous_raw else None
             if current != expected:
                 raise AgyError("The live agy login changed during publication; retry")
+            if previous_raw is None:
+                raise AgyError(
+                    "No existing agy Keychain item was found to verify the Keychain encoding format. "
+                    "Sign in with `agy` first or set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 to use file storage."
+                )
+            if not previous_raw.startswith(_GO_KEYRING_B64_PREFIX):
+                raise AgyError(
+                    "The existing agy macOS Keychain item does not use the expected "
+                    f"'{_GO_KEYRING_B64_PREFIX}' encoding; refusing to overwrite it. "
+                    "Set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 to use file-based switching instead."
+                )
             if project != previous_project:
                 self._write_live_project(project)
                 changed_project = True
@@ -1554,7 +1581,7 @@ class AgyManager:
                     "Cannot read the agy login from macOS Keychain (locked or unavailable)."
                 ) from exc
             recheck = _decode_macos_keychain_token(recheck_raw) if recheck_raw else None
-            if recheck != expected:
+            if recheck != expected or recheck_raw != previous_raw:
                 raise AgyError("The live agy login changed during publication; retry")
             try:
                 macos_keychain.set_password_stdin_only(KEYRING_SERVICE, KEYRING_ACCOUNT, encoded)
@@ -1567,24 +1594,16 @@ class AgyManager:
             try:
                 readback = macos_keychain.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
             except macos_keychain.KEYCHAIN_ERRORS as exc:
-                restored = self._restore_keychain_value(previous_raw)
-                detail = (
-                    "restored previous login"
-                    if restored
-                    else "could not restore previous Keychain item"
-                )
-                raise AgyError(
-                    f"Could not verify the agy login written to macOS Keychain ({detail})"
+                raise self._keychain_verify_failure(
+                    "Could not verify the agy login written to macOS Keychain",
+                    previous_raw,
+                    expected,
                 ) from exc
             if readback != encoded:
-                restored = self._restore_keychain_value(previous_raw)
-                detail = (
-                    "restored previous login"
-                    if restored
-                    else "could not restore previous Keychain item"
-                )
-                raise AgyError(
-                    f"macOS Keychain write verification failed (read-back mismatch); {detail}"
+                raise self._keychain_verify_failure(
+                    "macOS Keychain write verification failed (read-back mismatch)",
+                    previous_raw,
+                    expected,
                 )
         except (AgyError, OSError, KeyboardInterrupt) as exc:
             if isinstance(exc, KeyboardInterrupt) and project != previous_project:
